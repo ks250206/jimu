@@ -1,0 +1,78 @@
+import jimu.ooxml as ox
+import jimu.masu as x
+import jimu.shorui as w
+import jimu.emaku as p
+import std.image
+import std.archive as zip
+
+@test fn spreadsheet() {
+  let book = x.workbook("集計", [[x.Blank, x.Text(""), x.Boolean(false), x.Number(2.0)], [x.Text(" A&B "), x.Number(4.0)]]).unwrap()
+  let opened = ox.decode(ox.encode(book).unwrap()).unwrap()
+  let a = x.sheet(opened, "集計").unwrap()
+  let row = x.read_range(a, "A1", "D1").unwrap()[0]
+  assert row[0].value == x.Blank && row[1].value == x.Text("")
+  assert row[2].value == x.Boolean(false) && row[3].value == x.Number(2.0)
+  let changed = x.set_cell(opened, "集計", "B2", x.Number(3.25)).unwrap()
+  let b = x.sheet(changed, "集計").unwrap()
+  assert x.table(b, "A2", "B2").unwrap() == [[" A&B ", "3.25"]]
+  assert x.table(a, "B2", "B2").unwrap() == [["4"]]
+  assert x.set_cell(opened, "集計", "C2", x.Blank).is_err()
+  assert x.address(1048576, 16384) == Ok("XFD1048576")
+  assert x.read_range(a, "XFE1", "XFE2").is_err()
+}
+
+@test fn relationships() {
+  let doc = w.build(w.document()).unwrap()
+  assert ox.inspect(doc.entries.push(doc.entries[0])).is_err()
+  assert ox.resolve("ppt/slides/slide1.xml", "../media/p.png") == Ok("ppt/media/p.png")
+  assert ox.resolve("xl/book.xml", "../../bad").is_err()
+  let root = "_rels/.rels"
+  let good = ox.rel("rId1", "officeDocument", doc.main)
+  for bad in [good, ox.rel("rId2", "image", "missing.png"), ox.rel("rId2", "image", doc.main)] {
+    let mut entries = doc.entries
+    for i in 0..<entries.len() {
+      if entries[i].name == root { entries[i] = ox.rels(root, good + bad).unwrap() }
+    }
+    assert ox.inspect(entries).is_err()
+  }
+  assert ox.inspect(doc.entries.push(zip.entry("word/vbaProject.bin", []).unwrap())).is_err()
+}
+
+@test fn report() {
+  let rows = [["試料", "平均値"], ["A & B", "7"]]
+  let d = w.append_text(w.append_heading(w.document(), "結果", 1), " 日本語\n二行目 ")
+  let doc = w.build(w.append_table(d, rows)).unwrap()
+  let root = ox.element(doc, doc.main).unwrap()
+  assert root.text_content().contains(" 日本語二行目 ")
+  assert root.text_content().contains("試料平均値A & B7")
+  let png = image.png(image.rgb(1, 1, [0, 120, 80]).unwrap()).unwrap()
+  let first = p.add_text(p.slide(), p.mm(1, 2, 200, 30), "結果")
+  let pres = p.add_slide(p.presentation(), p.add_table(first, p.mm(1, 40, 200, 70), rows))
+  let second = p.add_picture(p.slide(), p.mm(3, 4, 40, 50), png)
+  let deck = p.build(p.add_slide(pres, second)).unwrap()
+  let a = ox.target(deck, deck.main, "rId2", "slide").unwrap()
+  let b = ox.target(deck, deck.main, "rId3", "slide").unwrap()
+  assert ox.target(deck, a, "rId1", "slideLayout") == ox.target(deck, b, "rId1", "slideLayout")
+  assert ox.element(deck, a).unwrap().text_content() == "結果試料平均値A & B7"
+  assert ox.get(deck, ox.target(deck, b, "rId2", "image").unwrap()).unwrap().data == png
+  assert p.build(p.add_slide(pres, p.add_picture(p.slide(), p.mm(1, 1, 10, 10), [0]))).is_err()
+}
+
+@test fn preserve_formula_and_unknown_markup() {
+  let book = x.workbook("Sheet", [[x.Number(1.0)]]).unwrap()
+  let path = "xl/worksheets/sheet1.xml"
+  let mut entries = book.entries
+  for i in 0..<entries.len() {
+    if entries[i].name == path {
+      entries[i] = ox.part(path, "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData><row r='1'><c r='A1' s='2'><v>1</v></c><c r='B1'><f>A1+1</f><v>2</v></c><c r='C1'><extLst/></c></row></sheetData></worksheet>").unwrap()
+    }
+  }
+  let source = ox.inspect(entries).unwrap()
+  assert x.set_cell(source, "Sheet", "C1", x.Blank).is_err()
+  let edited = x.set_cell(source, "Sheet", "A1", x.Number(3.0)).unwrap()
+  let formula = x.sheet(edited, "Sheet").unwrap().cells.get("B1").unwrap()
+  assert formula.formula == Some("A1+1") && formula.value == x.Number(2.0)
+  let cells = ox.element(edited, path).unwrap().first_child("sheetData").unwrap().first_child("row").unwrap().children_named("c")
+  assert cells[0].attr("s") == Some("2")
+  assert cells[2].first_child("extLst").is_some()
+}

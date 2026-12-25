@@ -1,0 +1,300 @@
+module masu
+
+import ooxml as ox
+import std.xml
+import std.bytes
+
+pub enum Value { Blank, Text(String), Number(F64), Boolean(Bool), ErrorCode(String) }
+pub struct Cell { pub value: Value, pub formula: Option[String] = None }
+pub struct Sheet { pub path: String, pub cells: Map[String, Cell] }
+
+pub fn address(row: Int, col: Int) -> Result[String, String] {
+  if row < 1 || row > 1048576 || col < 1 || col > 16384 {
+    return Err("address outside worksheet")
+  }
+  let mut n = col
+  let mut letters = ""
+  while n > 0 {
+    n -= 1
+    letters = (65 + n % 26).to_char().unwrap().to_string() + letters
+    n = n / 26
+  }
+  Ok(letters + row.to_string())
+}
+
+fn position(s: String) -> Result[(Int, Int), String] {
+  let mut col = 0
+  let mut row = 0
+  for c in s.chars() {
+    let k = c.to_int()
+    if k >= 65 && k <= 90 && row == 0 { col = col * 26 + k - 64 }
+    else if k >= 48 && k <= 57 && col > 0 && (row > 0 || k != 48) { row = row * 10 + k - 48 }
+    else {
+      return Err("invalid A1: " + s)
+    }
+    if col > 16384 || row > 1048576 {
+      return Err("out of bounds: " + s)
+    }
+  }
+  if row == 0 {
+    return Err("missing row: " + s)
+  }
+  Ok((row, col))
+}
+
+fn rich(el: xml.Element) -> String {
+  let mut out = ""
+  for node in el.children {
+    match node {
+      xml.El(e) => {
+        if e.name == "t" { out += e.text_content() }
+        if e.name == "r" { out += rich(e) }
+      },
+      _ => (),
+    }
+  }
+  out
+}
+
+fn read_value(el: xml.Element, shared: Array[String], at: String) -> Result[Value, String] {
+  let kind = el.attr("t").unwrap_or("n")
+  if kind == "inlineStr" {
+    return Ok(Text(rich(el.first_child("is").ok_or(at + ": missing is")?)))
+  }
+  let v = el.first_child("v")
+  if v.is_none() {
+    return Ok(Blank)
+  }
+  let raw = v.unwrap().text_content()
+  if raw == "" && kind == "n" {
+    return Ok(Blank)
+  }
+  match kind {
+    "s" => Ok(Text(shared.get(raw.to_int().ok_or(at)?).ok_or(at + ": bad shared string")?)),
+    "str" => Ok(Text(raw)),
+    "n" => Ok(Number(raw.to_f64().ok_or(at + ": invalid number")?)),
+    "b" => if raw == "0" || raw == "1" { Ok(Boolean(raw == "1")) } else { Err(at + ": invalid boolean") },
+    "e" => Ok(ErrorCode(raw)),
+    _ => Err(at + ": unsupported cell type " + kind),
+  }
+}
+
+fn path_of(p: ox.Package, name: String) -> Result[String, String] {
+  let wb = ox.element(p, p.main)?
+  let sheets = wb.first_child("sheets").ok_or(p.main + ": missing sheets")?
+  for s in sheets.children_named("sheet") {
+    if s.attr("name") == Some(name) {
+      return ox.target(p, p.main, s.attr("r:id").ok_or(name)?, "worksheet")
+    }
+  }
+  Err("unknown sheet: " + name)
+}
+
+pub fn sheet(p: ox.Package, name: String) -> Result[Sheet, String] {
+  let path = path_of(p, name)?
+  let mut shared: Array[String] = []
+  for link in p.links {
+    if link.source == p.main && link.kind == "sharedStrings" {
+      for si in ox.element(p, link.target)?.children_named("si") { shared = shared.push(rich(si)) }
+    }
+  }
+  let data = ox.element(p, path)?.first_child("sheetData").ok_or(path + ": missing sheetData")?
+  let mut cells: Map[String, Cell] = Map.new()
+  for row in data.children_named("row") {
+    for el in row.children_named("c") {
+      let refname = el.attr("r").ok_or(path + ": missing reference")?
+      let at = path + "!" + refname
+      let _ = position(refname)?
+      if cells.get(refname).is_some() {
+        return Err(at + ": duplicate")
+      }
+      let formula = match el.first_child("f") { Some(f) => Some(f.text_content()), None => None }
+      cells = cells.insert(refname, Cell { value: read_value(el, shared, at)?, formula })
+    }
+  }
+  Ok(Sheet { path, cells })
+}
+
+pub fn read_range(s: Sheet, start: String, end: String) -> Result[Array[Array[Cell]], String] {
+  let (y, x) = position(start)?
+  let (bottom, right) = position(end)?
+  if bottom < y || right < x || (bottom - y + 1) * (right - x + 1) > 1048576 {
+    return Err("invalid range")
+  }
+  let mut rows: Array[Array[Cell]] = []
+  for r in y..<(bottom + 1) {
+    let mut row: Array[Cell] = []
+    for c in x..<(right + 1) {
+      row = row.push(s.cells.get(address(r, c)?).unwrap_or(Cell { value: Blank, .. }))
+    }
+    rows = rows.push(row)
+  }
+  Ok(rows)
+}
+
+pub fn display(v: Value) -> String {
+  match v { Blank => "", Text(s) => s, Number(x) => x.to_string(), Boolean(b) => if b { "TRUE" } else { "FALSE" }, ErrorCode(s) => s }
+}
+
+pub fn table(s: Sheet, start: String, end: String) -> Result[Array[Array[String]], String] {
+  let mut out: Array[Array[String]] = []
+  for row in read_range(s, start, end)? {
+    out = out.push(row.iter().map(fn(c: Cell) { display(c.value) }).collect())
+  }
+  Ok(out)
+}
+
+fn cell_xml(at: String, v: Value) -> Result[String, String] {
+  let body = match v {
+    Blank => "/>",
+    Text(s) => " t=\"inlineStr\"><is><t xml:space=\"preserve\">" + xml.escape(s) + "</t></is></c>",
+    Number(x) => {
+      if !x.is_finite() {
+        return Err(at + ": non-finite number")
+      }
+      "><v>" + x.to_string() + "</v></c>"
+    },
+    Boolean(b) => " t=\"b\"><v>" + (if b { "1" } else { "0" }) + "</v></c>",
+    ErrorCode(s) => " t=\"e\"><v>" + xml.escape(s) + "</v></c>",
+  }
+  Ok("<c r=\"" + at + "\"" + body)
+}
+
+pub fn workbook(name: String, rows: Array[Array[Value]]) -> Result[ox.Package, String] {
+  if name.is_empty() || name.len() > 31 {
+    return Err("invalid sheet name")
+  }
+  for c in name.chars() { if "[]:*?/\\".contains(c.to_string()) {
+    return Err("invalid sheet name")
+  }
+  }
+  let ns = " xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+  let wb = "<workbook" + ns + " xmlns:r=\"" + ox.office() + "\"><sheets><sheet name=\"" + xml.escape(name) + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+  let mut data = "<worksheet" + ns + "><sheetData>"
+  for i in 0..<rows.len() {
+    data += "<row r=\"" + (i + 1).to_string() + "\">"
+    for j in 0..<rows[i].len() { data += cell_xml(address(i + 1, j + 1)?, rows[i][j])? }
+    data += "</row>"
+  }
+  let main = "xl/workbook.xml"
+  let path = "xl/worksheets/sheet1.xml"
+  ox.create(main, [ox.part(main, wb)?, ox.part(path, data + "</sheetData></worksheet>")?, ox.rels("xl/_rels/workbook.xml.rels", ox.rel("rId1", "worksheet", "worksheets/sheet1.xml"))?], [(main, "spreadsheetml.sheet.main"), (path, "spreadsheetml.worksheet")])
+}
+
+fn attrs(el: xml.Element, skip: Array[String]) -> Array[(String, String)] {
+  el.attrs.iter().filter(fn(p: (String, String)) { !skip.contains(p.0) }).collect()
+}
+
+// Rewrite only the selected cell. Unrecognized children of that cell cannot
+// safely be moved across a value or formula replacement.
+fn simple_value(el: xml.Element) -> Bool {
+  if !["is", "v", "f", "t"].contains(el.name) {
+    return false
+  }
+  for (name, value) in el.attrs {
+    if el.name != "t" || name != "xml:space" {
+      return false
+    }
+  }
+  for node in el.children {
+    match node {
+      xml.El(child) => {
+        if el.name != "is" || child.name != "t" || !simple_value(child) {
+          return false
+        }
+      },
+      _ => (),
+    }
+  }
+  true
+}
+
+fn rewrite(el: xml.Element, refname: String, replacement: xml.Element) -> Result[(xml.Element, Int), String] {
+  if el.name == "c" && el.attr("r") == Some(refname) {
+    for node in el.children {
+      match node {
+        xml.El(child) => {
+          if !simple_value(child) {
+            return Err(refname + ": unsupported child " + child.name)
+          }
+        },
+        _ => (),
+      }
+    }
+    let mut kept = attrs(el, ["t"])
+    if replacement.attr("t").is_some() { kept = kept.push(("t", replacement.attr("t").unwrap())) }
+    return Ok((xml.Element { name: "c", attrs: kept, children: replacement.children }, 1))
+  }
+  let mut children: Array[xml.Node] = []
+  let mut count = 0
+  for node in el.children {
+    match node {
+      xml.El(child) => {
+        if ["sheetData", "row", "c"].contains(child.name) {
+          let (updated, n) = rewrite(child, refname, replacement)?
+          count += n
+          children = children.push(xml.El(updated))
+        } else { children = children.push(node) }
+      },
+      _ => { children = children.push(node) },
+    }
+  }
+  Ok((xml.Element { name: el.name, attrs: el.attrs, children }, count))
+}
+
+fn recalc(wb: xml.Element) -> xml.Element {
+  let mut children: Array[xml.Node] = []
+  let mut added = false
+  let flags = [("fullCalcOnLoad", "1"), ("forceFullCalc", "1"), ("calcMode", "auto")]
+  let calc = xml.El(xml.Element { name: "calcPr", attrs: flags, children: [] })
+  for node in wb.children {
+    match node {
+      xml.El(e) => {
+        if e.name == "calcPr" {
+          let mut pairs = attrs(e, ["fullCalcOnLoad", "forceFullCalc", "calcMode"])
+          for flag in flags { pairs = pairs.push(flag) }
+          children = children.push(xml.El(xml.Element { name: e.name, attrs: pairs, children: e.children }))
+          added = true
+          continue
+        }
+        if !added && ["oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"].contains(e.name) {
+          children = children.push(calc)
+          added = true
+        }
+      },
+      _ => (),
+    }
+    children = children.push(node)
+  }
+  if !added { children = children.push(calc) }
+  xml.Element { name: wb.name, attrs: wb.attrs, children }
+}
+
+pub fn set_cell(p: ox.Package, name: String, refname: String, value: Value) -> Result[ox.Package, String] {
+  let path = path_of(p, name)?
+  let _ = position(refname)?
+  for link in p.links {
+    if link.kind == "calcChain" {
+      return Err(path + "!" + refname + ": cannot safely preserve calculation chain")
+    }
+  }
+  let replacement = xml.parse(cell_xml(refname, value)?)?
+  let mut entries = p.entries
+  for i in 0..<entries.len() {
+    let part = entries[i].name
+    if part != path && part != p.main { continue }
+    let raw = bytes.from_utf8(entries[i].data)?
+    if raw.contains("<!--") || raw.replace("<?xml ", "").contains("<?") {
+      return Err(part + ": cannot preserve comment or processing instruction")
+    }
+    let el = xml.parse(raw)?
+    if part == path {
+      let (edited, count) = rewrite(el, refname, replacement)?
+      if count != 1 {
+        return Err(path + "!" + refname + ": expected one existing cell")
+      }
+      entries[i] = ox.part(part, edited.to_string())?
+    } else { entries[i] = ox.part(part, recalc(el).to_string())? }
+  }
+  ox.inspect(entries)
+}

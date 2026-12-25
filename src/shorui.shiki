@@ -1,0 +1,92 @@
+module shorui
+
+import ooxml as ox
+import std.xml
+
+pub struct Run { pub text: String, pub bold: Bool = false, pub italic: Bool = false }
+pub struct Paragraph { pub runs: Array[Run], pub level: Int = 0 }
+pub enum Block { Para(Paragraph), Table(Array[Array[String]]) }
+pub struct Document { pub blocks: Array[Block] = [] }
+
+pub fn document() -> Document { Document { .. } }
+
+pub fn append(d: Document, p: Paragraph) -> Document { Document { blocks: d.blocks.push(Para(p)) } }
+
+pub fn append_heading(d: Document, s: String, level: Int) -> Document {
+  append(d, Paragraph { runs: [Run { text: s, .. }], level })
+}
+
+pub fn append_text(d: Document, s: String) -> Document {
+  append(d, Paragraph { runs: [Run { text: s, .. }], .. })
+}
+
+pub fn append_table(d: Document, rows: Array[Array[String]]) -> Document {
+  Document { blocks: d.blocks.push(Table(rows)) }
+}
+
+fn paragraph(p: Paragraph) -> Result[String, String] {
+  if p.level < 0 || p.level > 9 {
+    return Err("heading level outside 1..9")
+  }
+  let mut body = "<w:p>"
+  if p.level > 0 {
+    body += "<w:pPr><w:pStyle w:val='Heading" + p.level.to_string() + "'/><w:keepNext/><w:outlineLvl w:val='" + (p.level - 1).to_string() + "'/></w:pPr>"
+  }
+  for run in p.runs {
+    body += "<w:r><w:rPr>"
+    if run.bold { body += "<w:b/>" }
+    if run.italic { body += "<w:i/>" }
+    body += "</w:rPr>"
+    let lines = run.text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for i in 0..<lines.len() {
+      if i > 0 { body += "<w:br/>" }
+      body += "<w:t xml:space='preserve'>" + xml.escape(lines[i]) + "</w:t>"
+    }
+    body += "</w:r>"
+  }
+  Ok(body + "</w:p>")
+}
+
+fn table(rows: Array[Array[String]]) -> Result[String, String] {
+  if rows.is_empty() || rows[0].is_empty() {
+    return Err("empty table")
+  }
+  let width = (9000 / rows[0].len()).to_string()
+  let mut body = "<w:tbl><w:tblPr><w:tblW w:w='9000' w:type='dxa'/><w:tblBorders>"
+  for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+    body += "<w:" + side + " w:val='single' w:sz='4' w:color='B5C8D3'/>"
+  }
+  body += "</w:tblBorders></w:tblPr><w:tblGrid>"
+  for col in rows[0] { body += "<w:gridCol w:w='" + width + "'/>" }
+  body += "</w:tblGrid>"
+  for i in 0..<rows.len() {
+    if rows[i].len() != rows[0].len() {
+      return Err("ragged table")
+    }
+    body += "<w:tr>"
+    for s in rows[i] {
+      body += "<w:tc><w:tcPr><w:tcW w:w='" + width + "' w:type='dxa'/>"
+      if i == 0 { body += "<w:shd w:fill='DCEEF0'/>" }
+      body += "</w:tcPr>" + paragraph(Paragraph { runs: [Run { text: s, bold: i == 0, .. }], .. })? + "</w:tc>"
+    }
+    body += "</w:tr>"
+  }
+  Ok(body + "</w:tbl>")
+}
+
+pub fn build(d: Document) -> Result[ox.Package, String] {
+  let ns = " xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'"
+  let mut body = "<w:document" + ns + "><w:body>"
+  for block in d.blocks {
+    body += match block { Para(p) => paragraph(p)?, Table(rows) => table(rows)? }
+  }
+  body += "<w:sectPr><w:pgSz w:w='11906' w:h='16838'/><w:pgMar w:top='1440' w:right='1440' w:bottom='1440' w:left='1440' w:header='720' w:footer='720' w:gutter='0'/></w:sectPr></w:body></w:document>"
+  let mut styles = "<w:styles" + ns + "><w:style w:type='paragraph' w:default='1' w:styleId='Normal'><w:name w:val='Normal'/></w:style>"
+  for i in 1..<10 {
+    let level = i.to_string()
+    styles += "<w:style w:type='paragraph' w:styleId='Heading" + level + "'><w:name w:val='heading " + level + "'/><w:basedOn w:val='Normal'/><w:next w:val='Normal'/><w:qFormat/><w:pPr><w:outlineLvl w:val='" + (i - 1).to_string() + "'/></w:pPr><w:rPr><w:b/><w:color w:val='19465A'/><w:sz w:val='" + (42 - 2 * i).to_string() + "'/></w:rPr></w:style>"
+  }
+  let main = "word/document.xml"
+  let path = "word/styles.xml"
+  ox.create(main, [ox.part(main, body)?, ox.part(path, styles + "</w:styles>")?, ox.rels("word/_rels/document.xml.rels", ox.rel("rId1", "styles", "styles.xml"))?], [(main, "wordprocessingml.document.main"), (path, "wordprocessingml.styles")])
+}

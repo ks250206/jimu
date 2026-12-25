@@ -1,0 +1,254 @@
+module ooxml
+
+import std.archive as zip
+import std.bytes
+import std.xml
+import std.io
+import std.fs
+
+pub struct Link { pub source: String, pub id: String, pub kind: String, pub target: String }
+pub struct Package {
+  pub entries: Array[zip.Entry],
+  pub types: Map[String, String],
+  pub links: Array[Link],
+  pub main: String,
+  indices: Map[String, Int],
+}
+
+pub fn office() -> String { "http://schemas.openxmlformats.org/officeDocument/2006/relationships" }
+pub fn mime(s: String) -> String { "application/vnd.openxmlformats-officedocument." + s + "+xml" }
+
+pub fn part(path: String, body: String) -> Result[zip.Entry, String] {
+  for c in body.chars() {
+    if c.to_int() < 32 && c != '\n' && c != '\t' && c != '\r' {
+      return Err(path + ": invalid XML character")
+    }
+  }
+  zip.entry(path, bytes.utf8(body)?)
+}
+
+pub fn rel(id: String, kind: String, target: String) -> String {
+  "<Relationship Id=\"" + xml.escape(id) + "\" Type=\"" + office() + "/" + xml.escape(kind) + "\" Target=\"" + xml.escape(target) + "\"/>"
+}
+
+pub fn rels(path: String, body: String) -> Result[zip.Entry, String] {
+  part(path, "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" + body + "</Relationships>")
+}
+
+pub fn create(main: String, entries: Array[zip.Entry], types: Array[(String, String)]) -> Result[Package, String] {
+  let mut body = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/>"
+  for (name, kind) in types {
+    body += "<Override PartName=\"/" + xml.escape(name) + "\" ContentType=\"" + mime(kind) + "\"/>"
+  }
+  let root = rels("_rels/.rels", rel("rId1", "officeDocument", main))?
+  inspect(entries.push(root).push(part("[Content_Types].xml", body + "</Types>")?))
+}
+
+fn parse(e: zip.Entry) -> Result[xml.Element, String] {
+  match xml.parse(bytes.from_utf8(e.data)?) {
+    Ok(el) => Ok(el),
+    Err(msg) => Err("parse " + e.name + ": " + msg),
+  }
+}
+
+pub fn get(p: Package, name: String) -> Result[zip.Entry, String] {
+  let i = p.indices.get(name).ok_or("missing part: " + name)?
+  Ok(p.entries[i])
+}
+
+pub fn element(p: Package, name: String) -> Result[xml.Element, String] { parse(get(p, name)?) }
+
+pub fn resolve(source: String, target: String) -> Result[String, String] {
+  let mut path: Array[String] = []
+  if !target.starts_with("/") && !source.is_empty() {
+    let pieces = source.split("/")
+    path = pieces.slice(0, pieces.len() - 1).unwrap()
+  }
+  for seg in target.split("/") {
+    if seg == "" || seg == "." { continue }
+    if seg == ".." {
+      if path.is_empty() {
+        return Err(source + ": target outside package: " + target)
+      }
+      path = path.slice(0, path.len() - 1).unwrap()
+    } else { path = path.push(seg) }
+  }
+  Ok(path.join("/"))
+}
+
+fn source_of(path: String) -> Result[String, String] {
+  if path == "_rels/.rels" {
+    return Ok("")
+  }
+  let parts = path.split("/")
+  let n = parts.len()
+  if n < 2 || parts[n - 2] != "_rels" {
+    return Err("invalid relationship path: " + path)
+  }
+  let name = parts[n - 1]
+  Ok(parts.slice(0, n - 2).unwrap().push(name.substring(0, name.len() - 5).unwrap()).join("/"))
+}
+
+fn check_type(kind: String, t: String) -> Bool {
+  match kind {
+    "officeDocument" => t == mime("spreadsheetml.sheet.main") || t == mime("presentationml.presentation.main") || t == mime("wordprocessingml.document.main"),
+    "worksheet" => t == mime("spreadsheetml.worksheet"),
+    "sharedStrings" => t == mime("spreadsheetml.sharedStrings"),
+    "slide" => t == mime("presentationml.slide"),
+    "slideMaster" => t == mime("presentationml.slideMaster"),
+    "slideLayout" => t == mime("presentationml.slideLayout"),
+    "styles" => t == mime("spreadsheetml.styles") || t == mime("wordprocessingml.styles"),
+    "theme" => t == mime("theme"),
+    "image" => t.starts_with("image/"),
+    _ => true,
+  }
+}
+
+pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
+  let mut indices: Map[String, Int] = Map.new()
+  let mut seen: Map[String, Int] = Map.new()
+  for i in 0..<entries.len() {
+    let e = entries[i]
+    let checked = zip.entry(e.name, e.data)?
+    let key = checked.name.to_lower()
+    if seen.get(key).is_some() {
+      return Err("duplicate part: " + e.name)
+    }
+    if key.contains("vbaproject") || key.starts_with("_xmlsignatures/") || key.contains("encryptedpackage") {
+      return Err("unsupported part: " + e.name)
+    }
+    seen = seen.insert(key, i)
+    indices = indices.insert(e.name, i)
+  }
+  let idx = indices.get("[Content_Types].xml").ok_or("missing content types")?
+  let ct = parse(entries[idx])?
+  if ct.name != "Types" || ct.attr("xmlns") != Some("http://schemas.openxmlformats.org/package/2006/content-types") {
+    return Err("unsupported content types XML")
+  }
+  let mut defaults: Map[String, String] = Map.new()
+  let mut types: Map[String, String] = Map.new()
+  for d in ct.children_named("Default") {
+    let ext = d.attr("Extension").ok_or("missing Extension")?.to_lower()
+    if defaults.get(ext).is_some() {
+      return Err("duplicate extension: " + ext)
+    }
+    defaults = defaults.insert(ext, d.attr("ContentType").ok_or(ext)?)
+  }
+  for d in ct.children_named("Override") {
+    let name = resolve("", d.attr("PartName").ok_or("missing PartName")?)?
+    if types.get(name).is_some() || indices.get(name).is_none() {
+      return Err("invalid override: " + name)
+    }
+    types = types.insert(name, d.attr("ContentType").ok_or(name)?)
+  }
+  for e in entries {
+    if e.name == "[Content_Types].xml" { continue }
+    let parts = e.name.split(".")
+    let ext = parts[parts.len() - 1].to_lower()
+    let t = types.get(e.name).unwrap_or(defaults.get(ext).unwrap_or(""))
+    let lower = t.to_lower()
+    if t.is_empty() || lower.contains("macroenabled") || lower.contains("vbaproject") || lower.contains("digital-signature") || lower.contains("macrosheet") {
+      return Err("unsupported content type: " + e.name + " " + t)
+    }
+    if ext == "rels" && t != "application/vnd.openxmlformats-package.relationships+xml" {
+      return Err("invalid relationships type: " + e.name)
+    }
+    types = types.insert(e.name, t)
+  }
+  let mut links: Array[Link] = []
+  let mut main = ""
+  for e in entries {
+    if !e.name.ends_with(".rels") { continue }
+    let source = source_of(e.name)?
+    if source != "" && indices.get(source).is_none() {
+      return Err("missing source: " + source)
+    }
+    let mut ids: Array[String] = []
+    let rels = parse(e)?
+    if rels.name != "Relationships" || rels.attr("xmlns") != Some("http://schemas.openxmlformats.org/package/2006/relationships") {
+      return Err(e.name + ": unsupported relationships XML")
+    }
+    for r in rels.children_named("Relationship") {
+      let id = r.attr("Id").unwrap_or("")
+      if id == "" || ids.contains(id) {
+        return Err(e.name + ": invalid or duplicate id " + id)
+      }
+      ids = ids.push(id)
+      let mode = r.attr("TargetMode").unwrap_or("Internal")
+      if mode == "External" { continue }
+      if mode != "Internal" {
+        return Err(e.name + ": unsupported TargetMode")
+      }
+      let target = resolve(source, r.attr("Target").ok_or(e.name + ": missing target")?)?
+      let t = types.get(target).ok_or(e.name + " " + id + ": dangling " + target)?
+      let uri = r.attr("Type").ok_or(e.name + ": missing type")?
+      let parts = uri.split("/")
+      let kind = parts[parts.len() - 1]
+      if !check_type(kind, t) {
+        return Err(e.name + " " + id + ": unexpected type " + t)
+      }
+      if source == "" && uri == office() + "/officeDocument" {
+        if main != "" {
+          return Err("duplicate officeDocument")
+        }
+        main = target
+      }
+      links = links.push(Link { source, id, kind, target })
+    }
+  }
+  if main == "" {
+    return Err("missing officeDocument")
+  }
+  Ok(Package { entries, types, links, main, indices })
+}
+
+pub fn target(p: Package, source: String, id: String, kind: String) -> Result[String, String] {
+  for link in p.links {
+    if link.source == source && link.id == id && link.kind == kind {
+      return Ok(link.target)
+    }
+  }
+  Err(source + ": missing " + kind + " " + id)
+}
+
+pub fn decode(data: Array[Int]) -> Result[Package, String] {
+  inspect(zip.from_zip(data, zip.ExtractOptions { max_entries: 4096, max_total_bytes: 524288 })?)
+}
+
+pub fn encode(p: Package) -> Result[Array[Int], String] { zip.to_zip(p.entries) }
+
+async fn read_parts(file: FileReader) -> Result[Package, String] effects { Async, FileSystem } {
+  let z = await zip.zip_reader(file, zip.StreamLimits { max_entries: 4096, max_entry_bytes: 2097152, max_total_bytes: 16777216 })?
+  let mut parts: Array[zip.Entry] = []
+  for e in z.entries {
+    let reader = await zip.zip_open(z, e)?
+    let data = await io.read_to_end(reader, 2097152)
+    let closed = await io.close_reader(reader)
+    parts = parts.push(zip.entry(e.name, data?)?)
+    closed?
+  }
+  inspect(parts)
+}
+
+pub async fn open(path: String) -> Result[Package, String] effects { Async, FileSystem } {
+  let file = await io.open_reader(path)?
+  let result = await read_parts(file)
+  (await io.close_reader(file))?
+  result
+}
+
+async fn write_parts(file: FileWriter, p: Package) -> Result[Unit, String] effects { Async, FileSystem } {
+  let z = await zip.zip_writer(file)?
+  for e in p.entries { await zip.zip_add(z, e)? }
+  await zip.zip_finish(z)
+}
+
+pub async fn save(p: Package, path: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  if await fs.exists(path)? {
+    return Err("destination exists: " + path)
+  }
+  let file = await io.create_writer(path)?
+  let result = await write_parts(file, p)
+  (await io.close_writer(file))?
+  result
+}

@@ -1,0 +1,22 @@
+import jimu.ooxml as ox
+import jimu.masu as x
+import jimu.shorui as w
+import jimu.emaku as p
+import std.fs
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let source = await ox.open("input.xlsx")?
+  let edited = x.set_cell(source, "集計", "B2", x.Number(2.5))?
+  (await ox.save(edited, "updated.xlsx"))?
+  let rows = x.table(x.sheet(edited, "集計")?, "A1", "B3")?
+  let title = "試料別の平均値"
+  let heading = w.append_heading(w.document(), title, 1)
+  let report = w.append_text(heading, " 測定結果 \n単位は V です。")
+  (await ox.save(w.build(w.append_table(report, rows))?, "report.docx"))?
+  let first = p.add_text(p.slide(), p.mm(22, 15, 290, 22), title)
+  let deck = p.add_slide(p.presentation(), p.add_table(first, p.mm(22, 50, 290, 84), rows))
+  let png = await fs.read_bytes("chart.png")?
+  let second = p.add_picture(p.slide(), p.mm(30, 25, 270, 135), png)
+  (await ox.save(p.build(p.add_slide(deck, second))?, "slides.pptx"))?
+  Ok(())
+}

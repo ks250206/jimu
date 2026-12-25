@@ -1,0 +1,2 @@
+// Import jimu.masu, jimu.emaku, jimu.shorui or jimu.ooxml independently.
+pub fn version() -> String { "0.1.0" }

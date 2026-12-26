@@ -39,6 +39,7 @@ def fixture():
 
 
 def verify():
+    assert openpyxl.load_workbook("stream.xlsx").active["B12"].value == "α>β"
     expected = [["試料", "平均値"], ["A", "2.5"], ["B", "4"]]
     with ZipFile("input.xlsx") as before, ZipFile("updated.xlsx") as after:
         assert set(before.namelist()) == set(after.namelist())
@@ -62,6 +63,30 @@ def verify():
     pic = deck.slides[1].shapes[0]
     assert [pic.left, pic.top, pic.width, pic.height] == [v * 36000 for v in (30, 25, 270, 135)]
     assert pic.image.blob == Path("chart.png").read_bytes()
+    styled = openpyxl.load_workbook("styled.xlsx")
+    assert styled.sheetnames == ["分析", "別紙"]
+    assert styled["別紙"]["B3"].value == "追加"
+    grid = styled.active
+    assert grid["A1"].value == "分析 & 結果" and grid["A1"].font.bold
+    assert grid["A1"].fill.fgColor.rgb == "FF19465A"
+    assert grid["A2"].value.strftime("%Y-%m-%d") == "2026-02-28"
+    assert grid["A3"].value == "=B2*100" and grid["B2"].number_format == "0.0%"
+    assert grid.freeze_panes == "A2" and grid.auto_filter.ref == "A2:B3"
+    assert "A1:B1" in grid.merged_cells and grid.row_dimensions[1].height == 24
+    numeric, choices = grid.data_validations.dataValidation
+    assert numeric.type == "decimal" and str(numeric.sqref) == "B2:B20"
+    assert (float(numeric.formula1), float(numeric.formula2)) == (0, 1)
+    assert choices.type == "list" and choices.formula1 == '"合格,再確認"'
+    scale = grid.conditional_formatting["B2:B20"][0].colorScale
+    assert [c.rgb for c in scale.color] == ["FFF9BD66", "FF00776F"]
+    doc = docx.Document("styled.docx")
+    assert doc.sections[0].header.paragraphs[0].text == "分析 & 結果"
+    assert len(doc.inline_shapes) == 1 and len(doc.paragraphs) == 5
+    assert doc.paragraphs[1]._p.pPr.numPr is not None
+    custom = pptx.Presentation("styled.pptx")
+    assert custom.slide_width == 9144000
+    caption = custom.slides[0].shapes[1]
+    assert caption.text == "分析 & 結果" and caption.text_frame.paragraphs[0].runs[0].font.bold
     for slide in deck.slides:
         assert slide.slide_layout.slide_master
 

@@ -1,0 +1,57 @@
+import jimu.ooxml as ox
+import jimu.masu as x
+import jimu.emaku as p
+import jimu.shorui as w
+
+@test fn spreadsheet_edits() {
+  let g = x.Grid { name: "結果", rows: [[x.Field { value: x.Text("{{name}}"), .. }], [x.Field { value: x.Number(2.0), .. }], [x.Field { formula: "=SUM(A2:$B$2)", .. }]], .. }
+  let inserted = x.edit_grid(g, x.InsertRow, 2).unwrap()
+  assert inserted.rows[3][0].formula == "=SUM(A3:$B$3)"
+  let shifted = x.edit_grid(inserted, x.InsertColumn, 1).unwrap()
+  assert shifted.rows[3][1].formula == "=SUM(B3:$C$3)"
+  assert x.edit_grid(shifted, x.DeleteColumn, 2).unwrap().rows.len() == 4
+  assert x.edit_grid(inserted, x.DeleteRow, 3).is_err()
+  let book = x.build([g, x.Grid { name: "空", rows: [], .. }], []).unwrap()
+  assert x.sheet_names(book).unwrap() == ["結果", "空"]
+  let updated = x.put_cell(book, "空", "Z7", x.Number(12.0)).unwrap()
+  let calculated = x.put_formula(updated, "空", "C7", "=Z7*2").unwrap()
+  let filled = ox.render(calculated, [("name", "A<&>")]).unwrap()
+  assert x.table(x.sheet(filled, "結果").unwrap(), "A1", "A1").unwrap() == [["A<&>"]]
+  assert x.sheet(filled, "空").unwrap().cells.get("C7").unwrap().formula == Some("Z7*2")
+  assert x.date_value("1900-03-01").unwrap() == x.Number(61.0)
+  assert x.time_value(12, 0, 0).unwrap() == x.Number(0.5)
+  assert x.build([g, g], []).is_err()
+}
+
+@test fn templates() {
+  let d = w.append_text(w.document(), "測定 {{sample}}")
+  let doc = w.build_page(w.append_block(d, w.Items(["a", "b"], true)), w.Page { header: "Example", page_numbers: true, .. }).unwrap()
+  assert ox.render(doc, []).is_err()
+  let values = [("sample", "<A&B>")]
+  assert w.paragraphs(ox.render(doc, values).unwrap()).unwrap() == ["測定 <A&B>", "a", "b"]
+  let slide = p.add_styled(p.slide(), p.mm(1, 1, 100, 15), "{{sample}}", p.TextStyle { bold: true, .. })
+  let deck = p.arrange(p.add_slide(p.presentation(), slide), [0, 0]).unwrap()
+  let ppt = p.build_sized(deck, 9144000, 6858000).unwrap()
+  assert p.slide_text(ox.render(ppt, values).unwrap()).unwrap() == [["<A&B>"], ["<A&B>"]]
+}
+
+@test fn split_runs() {
+  let para = w.Paragraph { runs: [w.Run { text: "はじめ {", .. }, w.Run { text: "{na", bold: true, .. }, w.Run { text: "me}} / {{b}} おわり", .. }], .. }
+  let doc = w.build(w.append(w.document(), para)).unwrap()
+  let rendered = ox.render(doc, [("name", "日本語"), ("b", "<A&B>")]).unwrap()
+  assert w.paragraphs(rendered).unwrap() == ["はじめ 日本語 / <A&B> おわり"]
+  assert w.paragraphs(doc).unwrap() == ["はじめ {{name}} / {{b}} おわり"]
+}
+
+@test fn spreadsheet_rules() {
+  let grid = x.Grid { name: "入力", rows: [[x.Field { value: x.Text("表"), .. }], []], merges: ["A1:B1"], validations: [("B2:B9", x.Choices(["A&B", "試料"]))], scales: [x.ColorScale { area: "C2:C9", low: "DDDDDD", high: "00CC00" }], .. }
+  let g = x.edit_grid(grid, x.InsertRow, 2).unwrap()
+  assert g.validations[0].0 == "B3:B10"
+  assert g.scales[0].area == "C3:C10"
+  let book = x.build([g], []).unwrap()
+  assert x.put_cell(book, "入力", "A1", x.Text("題")).is_ok()
+  assert x.put_formula(book, "入力", "B1", "=1+2").is_err()
+  assert x.put_cell(book, "入力", "B1", x.Text("隠れる")).is_err()
+  assert x.build([x.Grid { name: "表", rows: [], validations: [("A1:A2", x.Choices(["a,b"]))], .. }], []).is_err()
+  assert x.build([x.Grid { name: "表", rows: [], validations: [("A1:A2", x.Between(1.0, 0.0))], .. }], []).is_err()
+}

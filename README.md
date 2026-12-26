@@ -45,6 +45,42 @@ python interop.py --target native
 - `masu.read_range` の両端を含みます。番地は大文字の A1 形式です。Cell の value は空白・文字列・数値・真偽値・エラーを区別し、数式セルではキャッシュ値を返します。formula は数式本文です。計算は閲覧側に任せます。日付と通貨の表示書式は適用しません。
 - `masu.set_cell` は既存セルを値で置き換え、再計算を要求します。共有数式、リッチテキストなど置換時に保持できない構造や計算チェーンがある場合は拒否します。未変更部品は展開後のバイト列を保持します。
 - `emaku` は 16:9 の新規資料にテキスト、表、PNG を指定順で追加します。Rect は EMU 単位で、mm 関数は整数ミリを受け取ります。写真は指定枠に合わせて伸縮します。PNG はコンテナと CRC を検査します。文字量に応じた自動レイアウトは行いません。
-- `shorui` は新規文書の見出し、段落、太字・斜体の Run、表に対応します。改ページは閲覧側に委ねます。
+- `shorui` は新規文書の見出し、段落、太字・斜体の Run、表に対応します。明示的な改ページには BreakPage を指定します。
 
 [設計書](DESIGN.md) · [テスト](tests/core.shiki)
+
+## 0.2 のテンプレート
+
+既存ファイルを ooxml.open で開き、ooxml.render に変数名と文字列の組を渡します。書式で分割されたプレースホルダーにも対応します。置換後の文字列は開始位置の書式を引き継ぎます。
+
+~~~shiki
+let source = (await ox.open("template.docx"))?
+let result = ox.render(source, [("name", "試料 A"), ("value", "2.5 V")])?
+(await ox.save(result, "result.docx"))?
+~~~
+
+変数は文書側に {{name}} のように書きます。Word の段落・ヘッダー・フッター、PowerPoint の段落・ノート、Excel の直接文字列・共有文字列が対象です。属性や数式には展開しません。未指定の変数はエラーです。複数の段落やセルをまたぐ変数には対応しません。
+
+## Excel
+
+- sheet_names は表示順にシート名を返します。put_cell と put_formula は既存のセルと未作成の番地の両方に書き込めます。数式は先頭の等号を省略できます。計算結果は Excel 側で更新してください。
+- 新規作成には masu.build に Grid の配列と Style の配列を渡します。Field.style の0は既定、1からが登録した書式です。Style.format には yyyy-mm-dd、0.0%、通貨記号と桁区切りなど Excel の表示形式を指定できます。date_value は1900年方式、time_value は1日に対する割合を返します。
+- Grid の widths は Excel の列幅、heights はポイント単位です。merges、filter は A1:B2 形式、freeze_rows と freeze_cols は先頭から固定する数です。
+- 結合範囲に書く場合は左上の番地を指定してください。ほかの位置への直接書き込みはエラーになります。
+- Grid.validations は範囲と入力規則の組の配列です。Choices はカンマ、二重引用符、改行を含まない項目を受け取り、区切りを含めて UTF-16 で255コード単位までです。Between は上下限を含む数値を許可します。どちらも空欄を許します。閲覧ソフトでの入力時に適用されます。
+- Grid.scales に ColorScale を渡すと、最小値から最大値まで2色で塗り分けます。area は A1:B2 形式、low と high は6桁の RGB です。入力規則と色の適用範囲は行列編集に合わせて移動します。
+- edit_grid は出力前の Grid に対し1始まりの位置で InsertRow、DeleteRow、InsertColumn、DeleteColumn を適用します。同じシート内の大文字 A1 参照、絶対参照、範囲の端点を調整します。削除した参照先、他シート参照、文字列リテラルなどはエラーとして扱います。既存ファイル全体の参照を書き換える操作は対象外です。
+
+### 大きいシート
+
+[行単位の例](examples/stream/src/main.shiki) は examples/stream で shiki run --target native --policy policy.json を実行できます。large.xlsx が存在しないディレクトリで実行してください。
+
+- write_rows は1始まりの行番号から値の配列を生成し、単一シートを ZIP へ順次出力します。
+- fold_rows は実在する各行の番号と番地から Cell への辞書を渡します。指定シートだけを逐次展開し、共有文字列はメモリに載せます。明示的な行番号とセル番地を持つ通常の UTF-8 XML が対象です。コメント、CDATA、接頭辞付きの行タグは対象外です。
+- 上限は行1 MiB、共有文字列やブック定義は各2 MiB、単一 ZIP 部品256 MiB、合計512 MiBです。大きなシートを保存した後に読み戻す場合も fold_rows を使います。
+
+## PowerPoint と Word
+
+- emaku.build_sized はスライドの幅と高さを EMU で受け取ります。add_styled は書体・色・サイズ・箇条書きなど、add_shape は矩形・楕円・矢印・線などを指定できます。画像は PNG と JPEG を受け取ります。arrange は作成中の資料に対し0始まりのスライド番号の配列で複製、並べ替え、削除を行います。slide_text は既存資料から表示順にテキストを抽出します。
+- shorui.append_block で BreakPage、Items、Hyperlink、Picture を追加します。画像サイズは EMU、build_page の用紙と余白は twip（1/20ポイント）です。ヘッダー、フッター、ページ番号を指定できます。paragraphs は本文直下の段落テキストを取得します。
+- [実行例](examples/report/src/main.shiki) と [相互運用テスト](examples/report/interop.py) に3形式の設定と検証手順があります。

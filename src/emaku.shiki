@@ -6,7 +6,11 @@ import std.archive as zip
 import std.hash
 
 pub struct Rect { pub x: Int, pub y: Int, pub w: Int, pub h: Int }
-pub enum Shape { Text(Rect, String), Picture(Rect, Array[Int]), Table(Rect, Array[Array[String]]) }
+pub struct TextStyle {
+  pub points: Int = 20, pub font: String = "Yu Gothic", pub color: String = "19465A",
+  pub bold: Bool = false, pub italic: Bool = false, pub bullet: Bool = false, pub align: String = "l",
+}
+pub enum Shape { Styled(Rect, String, TextStyle), Drawing(Rect, String, String), Text(Rect, String), Picture(Rect, Array[Int]), Table(Rect, Array[Array[String]]) }
 pub struct Slide { pub shapes: Array[Shape] = [] }
 pub struct Presentation { pub slides: Array[Slide] = [] }
 
@@ -131,7 +135,7 @@ fn valid_png(data: Array[Int]) -> Bool {
   false
 }
 
-fn slide_parts(s: Slide, num: String) -> Result[Array[zip.Entry], String] {
+fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[Array[zip.Entry], String] {
   let mut out: Array[zip.Entry] = []
   let mut body = "<p:sld" + ns() + ">" + tree()
   let mut links = ox.rel("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")
@@ -139,21 +143,41 @@ fn slide_parts(s: Slide, num: String) -> Result[Array[zip.Entry], String] {
     let id = (i + 2).to_string()
     let at = "slide" + num + " shape " + id
     let shape = s.shapes[i]
-    let rect = match shape { Text(r, _) => r, Picture(r, _) => r, Table(r, _) => r }
-    if rect.x < 0 || rect.y < 0 || rect.w <= 0 || rect.h <= 0 || rect.w > 12192000 || rect.h > 6858000 || rect.x > 12192000 - rect.w || rect.y > 6858000 - rect.h {
+    let rect = match shape { Styled(r, _, _) => r, Drawing(r, _, _) => r, Text(r, _) => r, Picture(r, _) => r, Table(r, _) => r }
+    if rect.x < 0 || rect.y < 0 || rect.w <= 0 || rect.h <= 0 || rect.w > width || rect.h > height || rect.x > width - rect.w || rect.y > height - rect.h {
       return Err(at + ": invalid rectangle")
     }
     let prop = "<p:cNvPr id='" + id + "' name='Shape " + id + "'/>"
     let geometry = transform(rect, "a") + "<a:prstGeom prst='rect'><a:avLst/></a:prstGeom>"
     match shape {
+      Drawing(r, kind, fill) => {
+        if !["rect", "roundRect", "ellipse", "triangle", "rightArrow", "leftArrow", "line"].contains(kind) || !ox.rgb(fill) {
+          return Err(at + ": invalid shape")
+        }
+        let paint = "<a:solidFill><a:srgbClr val='" + fill + "'/></a:solidFill>"
+        body += "<p:sp><p:nvSpPr>" + prop + "<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>" + transform(r, "a") + "<a:prstGeom prst='" + kind + "'><a:avLst/></a:prstGeom>" + paint + "<a:ln w='12700'>" + paint + "</a:ln></p:spPr></p:sp>"
+      },
+      Styled(r, t, style) => {
+        if !ox.rgb(style.color) || style.points < 1 || style.points > 400 || !["l", "ctr", "r", "just"].contains(style.align) {
+          return Err(at + ": invalid text style")
+        }
+        body += "<p:sp><p:nvSpPr>" + prop + "<p:cNvSpPr txBox='1'/><p:nvPr/></p:nvSpPr><p:spPr>" + geometry + "</p:spPr><p:txBody><a:bodyPr wrap='square'><a:normAutofit/></a:bodyPr><a:lstStyle/>"
+        for line in t.split("\n") {
+          body += "<a:p><a:pPr algn='" + style.align + "'>"
+          if style.bullet { body += "<a:buChar char='•'/>" }
+          body += "</a:pPr><a:r><a:rPr lang='ja-JP' sz='" + (style.points * 100).to_string() + "' b='" + style.bold.to_string() + "' i='" + style.italic.to_string() + "'><a:solidFill><a:srgbClr val='" + style.color + "'/></a:solidFill><a:latin typeface='" + xml.escape(style.font) + "'/><a:ea typeface='" + xml.escape(style.font) + "'/></a:rPr><a:t>" + xml.escape(line) + "</a:t></a:r></a:p>"
+        }
+        body += "</p:txBody></p:sp>"
+      },
       Text(r, t) => {
         body += "<p:sp><p:nvSpPr>" + prop + "<p:cNvSpPr txBox='1'/><p:nvPr/></p:nvSpPr><p:spPr>" + geometry + "</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>" + runs(t, 2800, "19465A") + "</p:txBody></p:sp>"
       },
       Picture(r, png) => {
-        if !valid_png(png) {
-          return Err(at + ": invalid PNG")
+        let jpeg = png.len() > 4 && png.slice(0, 3) == Some([255, 216, 255]) && png.slice(png.len() - 2, png.len()) == Some([255, 217])
+        if !jpeg && !valid_png(png) {
+          return Err(at + ": invalid PNG or JPEG")
         }
-        let file = "media/image" + num + "_" + id + ".png"
+        let file = "media/image" + num + "_" + id + (if jpeg { ".jpg" } else { ".png" })
         out = out.push(zip.entry("ppt/" + file, png)?)
         links += ox.rel("rId" + id, "image", "../" + file)
         body += "<p:pic><p:nvPicPr>" + prop + "<p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed='rId" + id + "'/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>" + geometry + "</p:spPr></p:pic>"
@@ -167,6 +191,13 @@ fn slide_parts(s: Slide, num: String) -> Result[Array[zip.Entry], String] {
 }
 
 pub fn build(p: Presentation) -> Result[ox.Package, String] {
+  build_sized(p, 12192000, 6858000)
+}
+
+pub fn build_sized(p: Presentation, width: Int, height: Int) -> Result[ox.Package, String] {
+  if width < 914400 || height < 914400 || width > 51206400 || height > 51206400 {
+    return Err("slide dimensions outside 1..56 inches")
+  }
   if p.slides.is_empty() {
     return Err("empty presentation")
   }
@@ -190,12 +221,36 @@ pub fn build(p: Presentation) -> Result[ox.Package, String] {
     let num = (i + 1).to_string()
     let file = "slides/slide" + num + ".xml"
     let rid = "rId" + (i + 2).to_string()
-    for e in slide_parts(p.slides[i], num)? { entries = entries.push(e) }
+    for e in slide_parts(p.slides[i], num, width, height)? { entries = entries.push(e) }
     types = types.push(("ppt/" + file, "presentationml.slide"))
     links += ox.rel(rid, "slide", file)
     body += "<p:sldId id='" + (256 + i).to_string() + "' r:id='" + rid + "'/>"
   }
-  body += "</p:sldIdLst><p:sldSz cx='12192000' cy='6858000'/><p:notesSz cx='6858000' cy='9144000'/></p:presentation>"
+  body += "</p:sldIdLst><p:sldSz cx='" + width.to_string() + "' cy='" + height.to_string() + "'/><p:notesSz cx='6858000' cy='9144000'/></p:presentation>"
   entries = entries.push(ox.part(main, body)?).push(ox.rels("ppt/_rels/presentation.xml.rels", links)?)
   ox.create(main, entries, types)
+}
+
+pub fn add_styled(s: Slide, r: Rect, body: String, style: TextStyle) -> Slide {
+  Slide { shapes: s.shapes.push(Styled(r, body, style)) }
+}
+
+pub fn add_shape(s: Slide, r: Rect, kind: String, color: String) -> Slide {
+  Slide { shapes: s.shapes.push(Drawing(r, kind, color)) }
+}
+
+pub fn arrange(p: Presentation, order: Array[Int]) -> Result[Presentation, String] {
+  let mut slides: Array[Slide] = []
+  for i in order { slides = slides.push(p.slides.get(i).ok_or("invalid slide index")?) }
+  Ok(Presentation { slides })
+}
+
+pub fn slide_text(p: ox.Package) -> Result[Array[Array[String]], String] {
+  let ids = ox.element(p, p.main)?.first_child("p:sldIdLst").ok_or("not a presentation")?
+  let mut out: Array[Array[String]] = []
+  for e in ids.children_named("p:sldId") {
+    let path = ox.target(p, p.main, e.attr("r:id").ok_or("missing slide id")?, "slide")?
+    out = out.push(ox.text_nodes(ox.element(p, path)?, "a:t"))
+  }
+  Ok(out)
 }

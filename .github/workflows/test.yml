@@ -1,5 +1,8 @@
 name: Shiki
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
 jobs:
@@ -9,10 +12,10 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Build pinned Shiki
@@ -21,7 +24,10 @@ jobs:
           git init -q "$dir"
           git -C "$dir" fetch --depth 1 https://github.com/ks250206/shiki-lang.git 28ed34bf66755b93d4086dff5d32be8eec4098b1
           git -C "$dir" checkout -q FETCH_HEAD
-          (cd "$dir" && cargo build --locked -p shiki-cli --bin shiki)
+          cd "$dir"
+          python3 scripts/selfhost_bootstrap.py --keep-stage2 target/verified-stage2
+          SHIKI_STAGE2_DIR="$dir/target/verified-stage2" cargo build --locked -p shiki-cli -p shiki-providers
+          target/debug/shiki --version --verbose | grep 'stage2-embedded: true'
           echo "$dir/target/debug" >> "$GITHUB_PATH"
       - name: Validate package
         run: |
@@ -29,13 +35,20 @@ jobs:
           shiki fmt --check tests
           shiki fmt --check examples
           shiki check
+          for example in examples/*/shiki.toml; do (cd "$(dirname "$example")" && shiki check); done
           shiki test
       - name: Verify generated Office documents
         working-directory: examples/report
         run: |
-          python -m pip install xlsxwriter openpyxl python-docx python-pptx 'Pillow>=10.1'
+          python -m pip install xlsxwriter==3.2.3 openpyxl==3.1.5 python-docx==1.2.0 python-pptx==1.0.2 Pillow==11.3.0
           python interop.py
           python interop.py --target native
       - name: Exercise large worksheets
         working-directory: examples/stream
-        run: shiki run --target native --policy policy.json
+        run: |
+          shiki run --target native --policy policy.json
+          python - <<'PYTHON'
+          import openpyxl
+          rows = list(openpyxl.load_workbook("large.xlsx", read_only=True).active.values)
+          assert rows == [(i, "日本語" * 1024) for i in range(1, 257)]
+          PYTHON

@@ -23,6 +23,9 @@ def fixture():
         draw.text((42, y + 25), label, fill="#19465a", font_size=40)
         draw.text((115 + value * 145, y + 25), str(value), fill="#19465a", font_size=40)
     image.save("chart.png")
+    image.resize((32, 16)).save("photo.jpg")
+    with open("photo.jpg", "ab") as photo:
+        photo.write(bytes(4))
     with xlsxwriter.Workbook("input.xlsx") as book:
         sheet = book.add_worksheet("集計")
         sheet.set_column("A:C", 18)
@@ -37,8 +40,26 @@ def fixture():
     with ZipFile("input.xlsx", "a") as package:
         package.writestr("customXml/item1.xml", b"<extra>" + b" " * 540000 + b"</extra>")
 
+    # Split tags at uncommon but valid whitespace and inside quoted attributes.
+    row = "<row\nr='1' custom='a/>b'><c r='A1'><v>42</v></c></row >"
+    for filename, body in [
+        ("spaces.xlsx", row),
+        ("duplicate.xlsx", row * 2),
+        ("oversize.xlsx", row.replace("42", "1" * 262145)),
+    ]:
+        with ZipFile("input.xlsx") as source, ZipFile(filename, "w") as dest:
+            for name in source.namelist():
+                data = source.read(name)
+                if name == "xl/worksheets/sheet1.xml":
+                    data = f"<worksheet><sheetData >{body}</sheetData ></worksheet>".encode()
+                dest.writestr(name, data)
+
 
 def verify():
+    photo = Path("photo.jpg").read_bytes()
+    assert pptx.Presentation("photo.pptx").slides[0].shapes[0].image.blob == photo
+    with ZipFile("photo.docx") as archive:
+        assert archive.read("word/media/image2.jpg") == photo
     assert openpyxl.load_workbook("stream.xlsx").active["B12"].value == "α>β"
     expected = [["試料", "平均値"], ["A", "2.5"], ["B", "4"]]
     with ZipFile("input.xlsx") as before, ZipFile("updated.xlsx") as after:

@@ -3,7 +3,6 @@ module emaku
 import ooxml as ox
 import std.xml
 import std.archive as zip
-import std.hash
 
 pub struct Rect { pub x: Int, pub y: Int, pub w: Int, pub h: Int }
 pub struct TextStyle {
@@ -68,7 +67,7 @@ fn transform(r: Rect, prefix: String) -> String {
 
 fn runs(s: String, size: Int, fg: String) -> String {
   let mut out = ""
-  for line in s.split("\n") {
+  for line in s.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
     out += "<a:p><a:r><a:rPr lang='ja-JP' sz='" + size.to_string() + "'><a:solidFill><a:srgbClr val='" + fg + "'/></a:solidFill></a:rPr><a:t>" + xml.escape(line) + "</a:t></a:r></a:p>"
   }
   out
@@ -101,40 +100,6 @@ fn table(r: Rect, rows: Array[Array[String]], id: String) -> Result[String, Stri
   Ok(out + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
 }
 
-fn u32be(data: Array[Int], i: Int) -> Int {
-  ((data[i] * 256 + data[i + 1]) * 256 + data[i + 2]) * 256 + data[i + 3]
-}
-
-// Validate the container without expanding pixels or re-encoding the image.
-fn valid_png(data: Array[Int]) -> Bool {
-  if data.len() < 57 || data.slice(0, 8) != Some([137, 80, 78, 71, 13, 10, 26, 10]) {
-    return false
-  }
-  let mut i = 8
-  let mut pixels = false
-  while i + 12 <= data.len() {
-    let n = u32be(data, i)
-    let end = i + 8 + n
-    if n < 0 || end + 4 > data.len() {
-      return false
-    }
-    let kind = data.slice(i + 4, i + 8).unwrap()
-    if hash.crc32(data.slice(i + 4, end).unwrap()).unwrap_or(-1) != u32be(data, end) {
-      return false
-    }
-    if i == 8 {
-      if n != 13 || kind != [73, 72, 68, 82] || u32be(data, 16) == 0 || u32be(data, 20) == 0 {
-        return false
-      }
-    } else if kind == [73, 68, 65, 84] { pixels = true }
-    else if kind == [73, 69, 78, 68] {
-      return pixels && n == 0 && end + 4 == data.len()
-    }
-    i = end + 4
-  }
-  false
-}
-
 fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[Array[zip.Entry], String] {
   let mut out: Array[zip.Entry] = []
   let mut body = "<p:sld" + ns() + ">" + tree()
@@ -144,7 +109,8 @@ fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[Array[z
     let at = "slide" + num + " shape " + id
     let shape = s.shapes[i]
     let rect = match shape { Styled(r, _, _) => r, Drawing(r, _, _) => r, Text(r, _) => r, Picture(r, _) => r, Table(r, _) => r }
-    if rect.x < 0 || rect.y < 0 || rect.w <= 0 || rect.h <= 0 || rect.w > width || rect.h > height || rect.x > width - rect.w || rect.y > height - rect.h {
+    let line = match shape { Drawing(_, kind, _) => kind == "line", _ => false }
+    if rect.x < 0 || rect.y < 0 || rect.w < 0 || rect.h < 0 || (rect.w == 0 && rect.h == 0) || (!line && (rect.w == 0 || rect.h == 0)) || rect.w > width || rect.h > height || rect.x > width - rect.w || rect.y > height - rect.h {
       return Err(at + ": invalid rectangle")
     }
     let prop = "<p:cNvPr id='" + id + "' name='Shape " + id + "'/>"
@@ -162,8 +128,9 @@ fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[Array[z
           return Err(at + ": invalid text style")
         }
         body += "<p:sp><p:nvSpPr>" + prop + "<p:cNvSpPr txBox='1'/><p:nvPr/></p:nvSpPr><p:spPr>" + geometry + "</p:spPr><p:txBody><a:bodyPr wrap='square'><a:normAutofit/></a:bodyPr><a:lstStyle/>"
-        for line in t.split("\n") {
-          body += "<a:p><a:pPr algn='" + style.align + "'>"
+        for line in t.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+          let indent = if style.bullet { " marL='342900' indent='-285750'" } else { "" }
+          body += "<a:p><a:pPr" + indent + " algn='" + style.align + "'>"
           if style.bullet { body += "<a:buChar char='•'/>" }
           body += "</a:pPr><a:r><a:rPr lang='ja-JP' sz='" + (style.points * 100).to_string() + "' b='" + style.bold.to_string() + "' i='" + style.italic.to_string() + "'><a:solidFill><a:srgbClr val='" + style.color + "'/></a:solidFill><a:latin typeface='" + xml.escape(style.font) + "'/><a:ea typeface='" + xml.escape(style.font) + "'/></a:rPr><a:t>" + xml.escape(line) + "</a:t></a:r></a:p>"
         }
@@ -173,11 +140,7 @@ fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[Array[z
         body += "<p:sp><p:nvSpPr>" + prop + "<p:cNvSpPr txBox='1'/><p:nvPr/></p:nvSpPr><p:spPr>" + geometry + "</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>" + runs(t, 2800, "19465A") + "</p:txBody></p:sp>"
       },
       Picture(r, png) => {
-        let jpeg = png.len() > 4 && png.slice(0, 3) == Some([255, 216, 255]) && png.slice(png.len() - 2, png.len()) == Some([255, 217])
-        if !jpeg && !valid_png(png) {
-          return Err(at + ": invalid PNG or JPEG")
-        }
-        let file = "media/image" + num + "_" + id + (if jpeg { ".jpg" } else { ".png" })
+        let file = "media/image" + num + "_" + id + ox.image_extension(png)?
         out = out.push(zip.entry("ppt/" + file, png)?)
         links += ox.rel("rId" + id, "image", "../" + file)
         body += "<p:pic><p:nvPicPr>" + prop + "<p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed='rId" + id + "'/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>" + geometry + "</p:spPr></p:pic>"
@@ -245,12 +208,33 @@ pub fn arrange(p: Presentation, order: Array[Int]) -> Result[Presentation, Strin
   Ok(Presentation { slides })
 }
 
+fn paragraphs(el: xml.Element) -> Array[String] {
+  let mut out: Array[String] = []
+  if el.name == "a:p" {
+    let mut text = ""
+    for child in el.children {
+      if let xml.El(e) = child {
+        if e.name == "a:br" { text += "\n" }
+        else { text += ox.text_nodes(e, "a:t").join("") }
+      }
+    }
+    if !text.is_empty() { out = out.push(text) }
+    return out
+  }
+  for child in el.children {
+    if let xml.El(e) = child {
+      for line in paragraphs(e) { out = out.push(line) }
+    }
+  }
+  out
+}
+
 pub fn slide_text(p: ox.Package) -> Result[Array[Array[String]], String] {
   let ids = ox.element(p, p.main)?.first_child("p:sldIdLst").ok_or("not a presentation")?
   let mut out: Array[Array[String]] = []
   for e in ids.children_named("p:sldId") {
     let path = ox.target(p, p.main, e.attr("r:id").ok_or("missing slide id")?, "slide")?
-    out = out.push(ox.text_nodes(ox.element(p, path)?, "a:t"))
+    out = out.push(paragraphs(ox.element(p, path)?))
   }
   Ok(out)
 }

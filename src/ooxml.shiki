@@ -6,6 +6,7 @@ import std.xml
 import std.io
 import std.fs
 import std.regex
+import std.hash
 
 pub struct Link { pub source: String, pub id: String, pub kind: String, pub target: String }
 pub struct Package {
@@ -20,8 +21,11 @@ pub fn office() -> String { "http://schemas.openxmlformats.org/officeDocument/20
 pub fn mime(s: String) -> String { "application/vnd.openxmlformats-officedocument." + s + "+xml" }
 
 pub fn part(path: String, body: String) -> Result[zip.Entry, String] {
+  if body.byte_len() > 262144 {
+    return Err(path + ": XML exceeds 256 KiB")
+  }
   for c in body.chars() {
-    if c.to_int() < 32 && c != '\n' && c != '\t' && c != '\r' {
+    if (c.to_int() < 32 && c != '\n' && c != '\t' && c != '\r') || c.to_int() >= 65534 && c.to_int() <= 65535 {
       return Err(path + ": invalid XML character")
     }
   }
@@ -53,13 +57,16 @@ fn parse(e: zip.Entry) -> Result[xml.Element, String] {
 }
 
 pub fn get(p: Package, name: String) -> Result[zip.Entry, String] {
-  let i = p.indices.get(name).ok_or("missing part: " + name)?
+  let i = p.indices.get(name.to_lower()).ok_or("missing part: " + name)?
   Ok(p.entries[i])
 }
 
 pub fn element(p: Package, name: String) -> Result[xml.Element, String] { parse(get(p, name)?) }
 
 pub fn resolve(source: String, target: String) -> Result[String, String] {
+  if source.contains("\\") || target.contains("\\") {
+    return Err("invalid part separator")
+  }
   let mut path: Array[String] = []
   if !target.starts_with("/") && !source.is_empty() {
     let pieces = source.split("/")
@@ -78,12 +85,12 @@ pub fn resolve(source: String, target: String) -> Result[String, String] {
 }
 
 fn source_of(path: String) -> Result[String, String] {
-  if path == "_rels/.rels" {
+  if path.to_lower() == "_rels/.rels" {
     return Ok("")
   }
   let parts = path.split("/")
   let n = parts.len()
-  if n < 2 || parts[n - 2] != "_rels" {
+  if n < 2 || parts[n - 2].to_lower() != "_rels" {
     return Err("invalid relationship path: " + path)
   }
   let name = parts[n - 1]
@@ -92,7 +99,7 @@ fn source_of(path: String) -> Result[String, String] {
 
 fn check_type(kind: String, t: String) -> Bool {
   match kind {
-    "officeDocument" => t == mime("spreadsheetml.sheet.main") || t == mime("presentationml.presentation.main") || t == mime("wordprocessingml.document.main"),
+    "officeDocument" => t == mime("spreadsheetml.sheet.main") || t == mime("presentationml.presentation.main") || t == mime("wordprocessingml.document.main") || t == mime("wordprocessingml.template.main") || t == mime("spreadsheetml.template.main") || t == mime("presentationml.template.main"),
     "worksheet" => t == mime("spreadsheetml.worksheet"),
     "sharedStrings" => t == mime("spreadsheetml.sharedStrings"),
     "slide" => t == mime("presentationml.slide"),
@@ -107,21 +114,19 @@ fn check_type(kind: String, t: String) -> Bool {
 
 pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
   let mut indices: Map[String, Int] = Map.new()
-  let mut seen: Map[String, Int] = Map.new()
   for i in 0..<entries.len() {
     let e = entries[i]
     let checked = zip.entry(e.name, e.data)?
     let key = checked.name.to_lower()
-    if seen.get(key).is_some() {
+    if indices.get(key).is_some() {
       return Err("duplicate part: " + e.name)
     }
     if key.contains("vbaproject") || key.starts_with("_xmlsignatures/") || key.contains("encryptedpackage") {
       return Err("unsupported part: " + e.name)
     }
-    seen = seen.insert(key, i)
-    indices = indices.insert(e.name, i)
+    indices = indices.insert(key, i)
   }
-  let idx = indices.get("[Content_Types].xml").ok_or("missing content types")?
+  let idx = indices.get("[content_types].xml").ok_or("missing content types")?
   let ct = parse(entries[idx])?
   if ct.name != "Types" || ct.attr("xmlns") != Some("http://schemas.openxmlformats.org/package/2006/content-types") {
     return Err("unsupported content types XML")
@@ -136,16 +141,18 @@ pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
     defaults = defaults.insert(ext, d.attr("ContentType").ok_or(ext)?)
   }
   for d in ct.children_named("Override") {
-    let name = resolve("", d.attr("PartName").ok_or("missing PartName")?)?
-    if types.get(name).is_some() || indices.get(name).is_none() {
+    let raw_name = resolve("", d.attr("PartName").ok_or("missing PartName")?)?
+    let name = entries[indices.get(raw_name.to_lower()).ok_or("missing override: " + raw_name)?].name
+    if types.get(name).is_some() {
       return Err("invalid override: " + name)
     }
     types = types.insert(name, d.attr("ContentType").ok_or(name)?)
   }
   for e in entries {
-    if e.name == "[Content_Types].xml" { continue }
-    let parts = e.name.split(".")
-    let ext = parts[parts.len() - 1].to_lower()
+    if e.name.to_lower() == "[content_types].xml" { continue }
+    let path = e.name.split("/")
+    let parts = path[path.len() - 1].split(".")
+    let ext = if parts.len() > 1 { parts[parts.len() - 1].to_lower() } else { "" }
     let t = types.get(e.name).unwrap_or(defaults.get(ext).unwrap_or(""))
     let lower = t.to_lower()
     if t.is_empty() || lower.contains("macroenabled") || lower.contains("vbaproject") || lower.contains("digital-signature") || lower.contains("macrosheet") {
@@ -154,16 +161,17 @@ pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
     if ext == "rels" && t != "application/vnd.openxmlformats-package.relationships+xml" {
       return Err("invalid relationships type: " + e.name)
     }
+    if e.data.len() > 262144 && t.starts_with("application/vnd.openxmlformats-officedocument.") && t.ends_with("+xml") {
+      return Err(e.name + ": Office XML exceeds 256 KiB, use fold_rows for large worksheets")
+    }
     types = types.insert(e.name, t)
   }
   let mut links: Array[Link] = []
   let mut main = ""
   for e in entries {
-    if !e.name.ends_with(".rels") { continue }
-    let source = source_of(e.name)?
-    if source != "" && indices.get(source).is_none() {
-      return Err("missing source: " + source)
-    }
+    if !e.name.to_lower().ends_with(".rels") { continue }
+    let owner = source_of(e.name)?
+    let source = if owner == "" { "" } else { entries[indices.get(owner.to_lower()).ok_or("missing source: " + owner)?].name }
     let mut ids: Array[String] = []
     let rels = parse(e)?
     if rels.name != "Relationships" || rels.attr("xmlns") != Some("http://schemas.openxmlformats.org/package/2006/relationships") {
@@ -180,7 +188,8 @@ pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
       if mode != "Internal" {
         return Err(e.name + ": unsupported TargetMode")
       }
-      let target = resolve(source, r.attr("Target").ok_or(e.name + ": missing target")?)?
+      let raw_target = resolve(source, r.attr("Target").ok_or(e.name + ": missing target")?)?
+      let target = entries[indices.get(raw_target.to_lower()).ok_or(e.name + ": dangling " + raw_target)?].name
       let t = types.get(target).ok_or(e.name + " " + id + ": dangling " + target)?
       let uri = r.attr("Type").ok_or(e.name + ": missing type")?
       let parts = uri.split("/")
@@ -205,7 +214,7 @@ pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
 
 pub fn target(p: Package, source: String, id: String, kind: String) -> Result[String, String] {
   for link in p.links {
-    if link.source == source && link.id == id && link.kind == kind {
+    if link.source.to_lower() == source.to_lower() && link.id == id && link.kind == kind {
       return Ok(link.target)
     }
   }
@@ -234,8 +243,10 @@ async fn read_parts(file: FileReader) -> Result[Package, String] effects { Async
 pub async fn open(path: String) -> Result[Package, String] effects { Async, FileSystem } {
   let file = await io.open_reader(path)?
   let result = await read_parts(file)
-  (await io.close_reader(file))?
-  result
+  let closed = await io.close_reader(file)
+  let value = result?
+  closed?
+  Ok(value)
 }
 
 async fn write_parts(file: FileWriter, p: Package) -> Result[Unit, String] effects { Async, FileSystem } {
@@ -250,8 +261,10 @@ pub async fn save(p: Package, path: String) -> Result[Unit, String] effects { As
   }
   let file = await io.create_writer(path)?
   let result = await write_parts(file, p)
-  (await io.close_writer(file))?
-  result
+  let closed = await io.close_writer(file)
+  let value = result?
+  closed?
+  Ok(value)
 }
 
 pub fn rgb(s: String) -> Bool {
@@ -268,20 +281,69 @@ pub fn rgb(s: String) -> Bool {
 // Office editors frequently split a single word into multiple styled runs.
 // Allocate replacements to the run containing the opening delimiter. Keep
 // text before/after it and each run's formatting in place.
-fn replace_runs(el: xml.Element, tag: String, pieces: Array[String], offset: Int) -> (xml.Element, Int) {
-  if el.name == tag {
-    let mut attrs = el.attrs
-    if el.attr("xml:space").is_none() && tag != "a:t" { attrs = attrs.push(("xml:space", "preserve")) }
-    return (xml.Element { name: tag, attrs, children: [xml.Text(pieces[offset])] }, offset + 1)
+fn in_group(parent: String, child: String, tag: String) -> Bool {
+  if tag == "t" {
+    return child == "t" || (child == "r" && (parent == "si" || parent == "is"))
   }
+  !["w:p", "a:p", "w:drawing", "w:txbxContent", "w:pict"].contains(child)
+}
+
+fn group_runs(el: xml.Element, tag: String) -> Array[String] {
+  if el.name == tag {
+    return [el.text_content()]
+  }
+  let mut out: Array[String] = []
+  for node in el.children {
+    if let xml.El(e) = node {
+      if in_group(el.name, e.name, tag) {
+        for t in group_runs(e, tag) { out = out.push(t) }
+      }
+    }
+  }
+  out
+}
+
+fn break_node(name: String) -> xml.Node {
+  xml.El(xml.Element { name, attrs: [], children: [] })
+}
+
+fn replace_runs(el: xml.Element, tag: String, pieces: Array[String], offset: Int) -> (xml.Element, Int) {
   let mut next = offset
   let mut children: Array[xml.Node] = []
   for node in el.children {
     match node {
       xml.El(e) => {
+        if tag == "t" && e.name == "rPh" { continue }
+        if !in_group(el.name, e.name, tag) { children = children.push(node)
+          continue
+        }
+        if e.name == tag {
+          let mut attrs = e.attrs
+          if tag != "a:t" {
+            attrs = attrs.iter().filter(fn(a: (String, String)) { a.0 != "xml:space" }).collect()
+            attrs = attrs.push(("xml:space", "preserve"))
+          }
+          let lines = if tag == "w:t" { pieces[next].split("\n") } else { [pieces[next]] }
+          for i in 0..<lines.len() {
+            if i > 0 { children = children.push(break_node("w:br")) }
+            children = children.push(xml.El(xml.Element { name: tag, attrs, children: [xml.Text(lines[i])] }))
+          }
+          next += 1
+          continue
+        }
         let (updated, after) = replace_runs(e, tag, pieces, next)
-        children = children.push(xml.El(updated))
         next = after
+        if tag == "a:t" && e.name == "a:r" && updated.first_child("a:t").is_some() {
+          let text = updated.first_child("a:t").unwrap()
+          let lines = text.text_content().split("\n")
+          for i in 0..<lines.len() {
+            if i > 0 { children = children.push(break_node("a:br")) }
+            let mut run: Array[xml.Node] = []
+            if let Some(style) = updated.first_child("a:rPr") { run = run.push(xml.El(style)) }
+            run = run.push(xml.El(xml.Element { name: tag, attrs: text.attrs, children: [xml.Text(lines[i])] }))
+            children = children.push(xml.El(xml.Element { name: e.name, attrs: e.attrs, children: run }))
+          }
+        } else { children = children.push(xml.El(updated)) }
       },
       _ => { children = children.push(node) },
     }
@@ -290,8 +352,11 @@ fn replace_runs(el: xml.Element, tag: String, pieces: Array[String], offset: Int
 }
 
 fn render_group(el: xml.Element, tag: String, bindings: Map[String, String]) -> Result[(xml.Element, Bool), String] {
-  let runs = text_nodes(el, tag)
+  let runs = group_runs(el, tag)
   let text = runs.join("")
+  if text.contains("{{{") || text.contains("}}}") {
+    return Err("ambiguous template delimiter")
+  }
   if !text.contains("{{") {
     return Ok((el, false))
   }
@@ -332,15 +397,6 @@ fn render_group(el: xml.Element, tag: String, bindings: Map[String, String]) -> 
 }
 
 fn render_element(el: xml.Element, bindings: Map[String, String]) -> Result[(xml.Element, Bool), String] {
-  if el.name == "w:p" {
-    return render_group(el, "w:t", bindings)
-  }
-  if el.name == "a:p" {
-    return render_group(el, "a:t", bindings)
-  }
-  if el.name == "si" || el.name == "is" {
-    return render_group(el, "t", bindings)
-  }
   let mut children: Array[xml.Node] = []
   let mut changed = false
   for node in el.children {
@@ -353,31 +409,51 @@ fn render_element(el: xml.Element, bindings: Map[String, String]) -> Result[(xml
       _ => { children = children.push(node) },
     }
   }
-  Ok((xml.Element { name: el.name, attrs: el.attrs, children }, changed))
+  let node = xml.Element { name: el.name, attrs: el.attrs, children }
+  let tag = match el.name { "w:p" => "w:t", "a:p" => "a:t", "si" => "t", "is" => "t", _ => "" }
+  if tag == "" {
+    return Ok((node, changed))
+  }
+  let (updated, dirty) = render_group(node, tag, bindings)?
+  Ok((updated, changed || dirty))
 }
 
 pub fn render(p: Package, values: Array[(String, String)]) -> Result[Package, String] {
   let mut bindings: Map[String, String] = Map.new()
-  for (name, value) in values {
+  for (raw_key, value) in values {
+    let name = raw_key.trim()
     if name.is_empty() || bindings.get(name).is_some() {
       return Err("invalid template key: " + name)
     }
-    bindings = bindings.insert(name, value)
+    bindings = bindings.insert(name, value.replace("\r\n", "\n").replace("\r", "\n"))
   }
   let mut entries = p.entries
+  let mut spreadsheet = false
   for i in 0..<entries.len() {
     let e = entries[i]
     let kind = p.types.get(e.name).unwrap_or("")
-    if !["presentationml.slide", "presentationml.notesSlide", "wordprocessingml.document.main", "wordprocessingml.header", "wordprocessingml.footer", "spreadsheetml.worksheet", "spreadsheetml.sharedStrings"].iter().any(fn(k: String) { mime(k) == kind }) { continue }
+    if !["presentationml.slide", "presentationml.notesSlide", "wordprocessingml.document.main", "wordprocessingml.template.main", "wordprocessingml.header", "wordprocessingml.footer", "spreadsheetml.worksheet", "spreadsheetml.sharedStrings"].iter().any(fn(k: String) { mime(k) == kind }) { continue }
     let raw = bytes.from_utf8(e.data)?
     if !raw.contains("{") { continue }
     let (el, changed) = render_element(parse(e)?, bindings)?
     if changed {
-      if raw.contains("<!--") || raw.replace("<?xml ", "").contains("<?") {
+      if loses_markup(raw) {
         return Err(e.name + ": cannot preserve comments or instructions")
       }
       entries[i] = part(e.name, el.to_string())?
+      if kind.contains("spreadsheetml.") { spreadsheet = true }
     }
+  }
+  if spreadsheet {
+    for link in p.links { if link.kind == "calcChain" {
+      return Err("cannot safely preserve calculation chain")
+    }
+    }
+    let idx = p.indices.get(p.main.to_lower()).ok_or("missing workbook")?
+    if loses_markup(bytes.from_utf8(entries[idx].data)?) {
+      return Err("cannot preserve workbook markup")
+    }
+    entries[idx] = part(p.main, recalc(parse(entries[idx])?).to_string())?
   }
   inspect(entries)
 }
@@ -394,4 +470,155 @@ pub fn text_nodes(el: xml.Element, tag: String) -> Array[String] {
     }
   }
   out
+}
+
+pub fn recalc(wb: xml.Element) -> xml.Element {
+  let mut children: Array[xml.Node] = []
+  let mut added = false
+  let flags = [("fullCalcOnLoad", "1"), ("forceFullCalc", "1"), ("calcMode", "auto")]
+  let calc = xml.El(xml.Element { name: "calcPr", attrs: flags, children: [] })
+  for node in wb.children {
+    match node {
+      xml.El(e) => {
+        if e.name == "calcPr" {
+          let mut pairs = e.attrs.iter().filter(fn(pair: (String, String)) { !["fullCalcOnLoad", "forceFullCalc", "calcMode"].contains(pair.0) }).collect()
+          for flag in flags { pairs = pairs.push(flag) }
+          children = children.push(xml.El(xml.Element { name: e.name, attrs: pairs, children: e.children }))
+          added = true
+          continue
+        }
+        if !added && ["oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"].contains(e.name) {
+          children = children.push(calc)
+          added = true
+        }
+      },
+      _ => (),
+    }
+    children = children.push(node)
+  }
+  if !added { children = children.push(calc) }
+  xml.Element { name: wb.name, attrs: wb.attrs, children }
+}
+
+pub fn loses_markup(raw: String) -> Bool {
+  let mut tail = raw
+  loop {
+    let parts = tail.split_once("<![CDATA[")
+    let text = match parts { Some((prefix, _)) => prefix, None => tail }
+    if text.contains("<!--") || text.replace("<?xml ", "").replace("<?xml\t", "").replace("<?xml\n", "").replace("<?xml\r", "").contains("<?") {
+      return true
+    }
+    if parts.is_none() {
+      return false
+    }
+    let rest = parts.unwrap().1.split_once("]]>")
+    if rest.is_none() {
+      return true
+    }
+    tail = rest.unwrap().1
+  }
+}
+
+fn u32be(data: Array[Int], i: Int) -> Int {
+  ((data[i] * 256 + data[i + 1]) * 256 + data[i + 2]) * 256 + data[i + 3]
+}
+
+// Validate the container without expanding pixels or re-encoding the image.
+fn valid_png(data: Array[Int]) -> Bool {
+  if data.len() < 57 || data.slice(0, 8) != Some([137, 80, 78, 71, 13, 10, 26, 10]) {
+    return false
+  }
+  let mut i = 8
+  let mut pixels = false
+  while i + 12 <= data.len() {
+    let n = u32be(data, i)
+    let end = i + 8 + n
+    if n < 0 || end + 4 > data.len() {
+      return false
+    }
+    let kind = data.slice(i + 4, i + 8).unwrap()
+    if hash.crc32(data.slice(i + 4, end).unwrap()).unwrap_or(-1) != u32be(data, end) {
+      return false
+    }
+    if i == 8 {
+      if n != 13 || kind != [73, 72, 68, 82] || u32be(data, 16) == 0 || u32be(data, 20) == 0 {
+        return false
+      }
+    } else if kind == [73, 68, 65, 84] { pixels = true }
+    else if kind == [73, 69, 78, 68] {
+      return pixels && n == 0 && end + 4 == data.len()
+    }
+    i = end + 4
+  }
+  false
+}
+
+// Walk marker segments and entropy-coded scans without decoding pixels.
+fn valid_jpeg(data: Array[Int]) -> Bool {
+  if data.slice(0, 2) != Some([255, 216]) {
+    return false
+  }
+  let mut pos = 2
+  let mut frame = false
+  let mut scan = false
+  let mut pixels = false
+  while pos < data.len() {
+    if data[pos] != 255 {
+      if !scan {
+        return false
+      }
+      pixels = true
+      pos += 1
+      continue
+    }
+    while pos < data.len() && data[pos] == 255 { pos += 1 }
+    if pos == data.len() {
+      return false
+    }
+    let marker = data[pos]
+    pos += 1
+    if marker == 217 {
+      return frame && pixels
+    }
+    if scan && (marker == 0 || (marker >= 208 && marker <= 215)) {
+      if marker == 0 { pixels = true }
+      continue
+    }
+    if marker == 0 || marker == 216 || pos + 2 > data.len() {
+      return false
+    }
+    let size = data[pos] * 256 + data[pos + 1]
+    if size < 2 || pos + size > data.len() {
+      return false
+    }
+    if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+      if size < 11 || size != 8 + 3 * data[pos + 7] {
+        return false
+      }
+      if data[pos + 3] + data[pos + 4] == 0 || data[pos + 5] + data[pos + 6] == 0 {
+        return false
+      }
+      frame = true
+    }
+    scan = marker == 218
+    if scan && (!frame || size < 8 || size != 6 + 2 * data[pos + 2]) {
+      return false
+    }
+    pos += size
+  }
+  false
+}
+
+pub fn image_extension(data: Array[Int]) -> Result[String, String] {
+  for b in data { if b < 0 || b > 255 {
+    return Err("invalid image byte")
+  }
+  }
+  if valid_png(data) {
+    return Ok(".png")
+  }
+  if valid_jpeg(data) {
+    return Ok(".jpg")
+  }
+  Err("invalid PNG or JPEG container")
 }

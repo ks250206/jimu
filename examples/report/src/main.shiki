@@ -47,5 +47,22 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
     Ok(label)
   })?
   assert first_row == "試料"
+  if await fs.exists("spaces.xlsx")? {
+    let read = fn(acc: Int, i: Int, cells: Map[String, x.Cell]) -> Result[Int, String] {
+      if cells.get("A1").ok_or("missing A1")?.value != x.Number(42.0) {
+        return Err("unexpected value")
+      }
+      Ok(acc + 1)
+    }
+    assert await x.fold_rows("spaces.xlsx", "集計", 0, read)? == 1
+    assert (await x.fold_rows("duplicate.xlsx", "集計", 0, read)).is_err()
+    assert (await x.fold_rows("oversize.xlsx", "集計", 0, read)).is_err()
+    assert (await ox.open("oversize.xlsx")).is_err()
+    let jpeg = await fs.read_bytes("photo.jpg")?
+    let pic = w.append_block(w.document(), w.Picture(jpeg, 360000, 180000))
+    (await ox.save(w.build(pic)?, "photo.docx"))?
+    let slide = p.add_picture(p.slide(), p.mm(1, 1, 10, 5), jpeg)
+    (await ox.save(p.build(p.add_slide(p.presentation(), slide))?, "photo.pptx"))?
+  }
   Ok(())
 }

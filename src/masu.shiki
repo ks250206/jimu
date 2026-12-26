@@ -64,7 +64,7 @@ fn rich(el: xml.Element) -> String {
 fn read_value(el: xml.Element, shared: Array[String], at: String) -> Result[Value, String] {
   let kind = el.attr("t").unwrap_or("n")
   if kind == "inlineStr" {
-    return Ok(Text(rich(el.first_child("is").ok_or(at + ": missing is")?)))
+    return Ok(match el.first_child("is") { Some(v) => Text(rich(v)), None => Blank })
   }
   let v = el.first_child("v")
   if v.is_none() {
@@ -77,7 +77,11 @@ fn read_value(el: xml.Element, shared: Array[String], at: String) -> Result[Valu
   match kind {
     "s" => Ok(Text(shared.get(raw.to_int().ok_or(at)?).ok_or(at + ": bad shared string")?)),
     "str" => Ok(Text(raw)),
-    "n" => Ok(Number(raw.to_f64().ok_or(at + ": invalid number")?)),
+    "d" => Ok(Text(raw)),
+    "n" => {
+      let x = raw.to_f64().ok_or(at + ": invalid number")?
+      if x.is_finite() { Ok(Number(x)) } else { Err(at + ": nonfinite number") }
+    },
     "b" => if raw == "0" || raw == "1" { Ok(Boolean(raw == "1")) } else { Err(at + ": invalid boolean") },
     "e" => Ok(ErrorCode(raw)),
     _ => Err(at + ": unsupported cell type " + kind),
@@ -85,7 +89,10 @@ fn read_value(el: xml.Element, shared: Array[String], at: String) -> Result[Valu
 }
 
 fn path_of(p: ox.Package, name: String) -> Result[String, String] {
-  let wb = ox.element(p, p.main)?
+  path_in(p, ox.element(p, p.main)?, name)
+}
+
+fn path_in(p: ox.Package, wb: xml.Element, name: String) -> Result[String, String] {
   let sheets = wb.first_child("sheets").ok_or(p.main + ": missing sheets")?
   for s in sheets.children_named("sheet") {
     if s.attr("name") == Some(name) {
@@ -165,14 +172,22 @@ fn cell_xml(at: String, v: Value) -> Result[String, String] {
   Ok("<c r=\"" + at + "\"" + body)
 }
 
+fn check_name(name: String) -> Result[Unit, String] {
+  let mut count = 0
+  for c in name.chars() {
+    if "[]:*?/\\".contains(c.to_string()) {
+      return Err("invalid sheet name")
+    }
+    count += if c.to_int() > 65535 { 2 } else { 1 }
+  }
+  if count == 0 || count > 31 || name.starts_with("'") || name.ends_with("'") {
+    return Err("invalid sheet name")
+  }
+  Ok(())
+}
+
 pub fn workbook(name: String, rows: Array[Array[Value]]) -> Result[ox.Package, String] {
-  if name.is_empty() || name.len() > 31 {
-    return Err("invalid sheet name")
-  }
-  for c in name.chars() { if "[]:*?/\\".contains(c.to_string()) {
-    return Err("invalid sheet name")
-  }
-  }
+  check_name(name)?
   let ns = " xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
   let wb = "<workbook" + ns + " xmlns:r=\"" + ox.office() + "\"><sheets><sheet name=\"" + xml.escape(name) + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
   let mut data = "<worksheet" + ns + "><sheetData>"
@@ -247,34 +262,6 @@ fn rewrite(el: xml.Element, refname: String, replacement: xml.Element) -> Result
   Ok((xml.Element { name: el.name, attrs: el.attrs, children }, count))
 }
 
-fn recalc(wb: xml.Element) -> xml.Element {
-  let mut children: Array[xml.Node] = []
-  let mut added = false
-  let flags = [("fullCalcOnLoad", "1"), ("forceFullCalc", "1"), ("calcMode", "auto")]
-  let calc = xml.El(xml.Element { name: "calcPr", attrs: flags, children: [] })
-  for node in wb.children {
-    match node {
-      xml.El(e) => {
-        if e.name == "calcPr" {
-          let mut pairs = attrs(e, ["fullCalcOnLoad", "forceFullCalc", "calcMode"])
-          for flag in flags { pairs = pairs.push(flag) }
-          children = children.push(xml.El(xml.Element { name: e.name, attrs: pairs, children: e.children }))
-          added = true
-          continue
-        }
-        if !added && ["oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"].contains(e.name) {
-          children = children.push(calc)
-          added = true
-        }
-      },
-      _ => (),
-    }
-    children = children.push(node)
-  }
-  if !added { children = children.push(calc) }
-  xml.Element { name: wb.name, attrs: wb.attrs, children }
-}
-
 pub fn set_cell(p: ox.Package, name: String, refname: String, value: Value) -> Result[ox.Package, String] {
   edit(p, name, refname, cell_xml(refname, value)?, false)
 }
@@ -301,7 +288,7 @@ fn edit(p: ox.Package, name: String, refname: String, body: String, create: Bool
     let part = entries[i].name
     if part != path && part != p.main { continue }
     let raw = bytes.from_utf8(entries[i].data)?
-    if raw.contains("<!--") || raw.replace("<?xml ", "").contains("<?") {
+    if ox.loses_markup(raw) {
       return Err(part + ": cannot preserve comment or processing instruction")
     }
     let el = xml.parse(raw)?
@@ -324,7 +311,7 @@ fn edit(p: ox.Package, name: String, refname: String, body: String, create: Bool
         return Err(path + "!" + refname + ": expected one existing cell")
       }
       entries[i] = ox.part(part, edited.to_string())?
-    } else { entries[i] = ox.part(part, recalc(el).to_string())? }
+    } else { entries[i] = ox.part(part, ox.recalc(el).to_string())? }
   }
   ox.inspect(entries)
 }
@@ -491,6 +478,9 @@ fn grid_xml(g: Grid, nstyles: Int) -> Result[String, String] {
   let mut regions: Array[(Int, Int, Int, Int)] = []
   for refname in g.merges {
     let b = bounds(refname)?
+    if b.0 == b.2 && b.1 == b.3 {
+      return Err("merge needs multiple cells")
+    }
     for a in regions {
       if a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3 {
         return Err("overlapping merge " + refname)
@@ -569,12 +559,9 @@ pub fn build(grids: Array[Grid], styles: Array[Style]) -> Result[ox.Package, Str
   let mut names: Array[String] = []
   for i in 0..<grids.len() {
     let g = grids[i]
-    if g.name.is_empty() || g.name.len() > 31 || g.name.starts_with("'") || g.name.ends_with("'") || names.contains(g.name.to_lower()) {
-      return Err("invalid or duplicate sheet: " + g.name)
-    }
-    for c in g.name.chars() { if "[]:*?/\\".contains(c.to_string()) {
-      return Err("invalid sheet name")
-    }
+    check_name(g.name)?
+    if names.contains(g.name.to_lower()) {
+      return Err("duplicate sheet: " + g.name)
     }
     names = names.push(g.name.to_lower())
     let num = (i + 1).to_string()
@@ -681,13 +668,31 @@ fn adjust(s: String, by_row: Bool, index: Int, delta: Int) -> Result[String, Str
   }
   let mut out = ""
   let mut start = 0
-  for m in regex.find_all_spans("\\$?[A-Z]{1,3}\\$?[1-9][0-9]*", s)? {
+  let range = "\\$?[A-Z]{1,3}\\s*:\\s*\\$?[A-Z]{1,3}|\\$?[1-9][0-9]*\\s*:\\s*\\$?[1-9][0-9]*"
+  let token = "\\$?[A-Z]{1,3}\\$?[1-9][0-9]*|[0-9]+(?:\\.[0-9]*)?E[+-]?[0-9]+"
+  for m in regex.find_all_spans(range + "|" + token, s)? {
     let before = s.substring(start, m.start).unwrap()
     let after = s.substring(m.end, s.len()).unwrap()
-    if after.starts_with("(") || regex.is_match("[A-Z0-9_.]$", before)? || regex.is_match("^[A-Z0-9_.]", after)? {
+    if regex.is_match("[A-Z0-9_.]$", before)? || regex.is_match("^[A-Z0-9_.]", after)? {
       return Err("ambiguous formula token " + m.text)
     }
-    out += before + shifted(m.text, by_row, index, delta)?
+    out += before
+    if m.text.contains(":") {
+      let mut refs: Array[String] = []
+      for piece in m.text.split(":") {
+        let ref = piece.trim()
+        if regex.is_match("[A-Z]", ref)? {
+          let full = shifted(ref + "1", false, index, if by_row { 0 } else { delta })?
+          refs = refs.push(full.substring(0, full.len() - 1).unwrap())
+        } else {
+          let full = shifted("A" + ref, true, index, if by_row { delta } else { 0 })?
+          refs = refs.push(full.substring(1, full.len()).unwrap())
+        }
+      }
+      out += refs.join(":")
+    } else if after.starts_with("(") || regex.is_match("^[0-9]", m.text)? {
+      out += m.text
+    } else { out += shifted(m.text, by_row, index, delta)? }
     start = m.end
   }
   Ok(out + s.substring(start, s.len()).unwrap())
@@ -732,8 +737,8 @@ pub fn edit_grid(g: Grid, op: Edit, index: Int) -> Result[Grid, String] {
   for v in g.validations { validations = validations.push((adjust(v.0, by_row, index, delta)?, v.1)) }
   let mut scales: Array[ColorScale] = []
   for s in g.scales { scales = scales.push(ColorScale { area: adjust(s.area, by_row, index, delta)?, low: s.low, high: s.high }) }
-  let heights = if by_row { splice(g.heights, index, delta, 15.0) } else { g.heights }
-  let widths = if by_row { g.widths } else { splice(g.widths, index, delta, 10.0) }
+  let heights = if by_row && index <= g.heights.len() { splice(g.heights, index, delta, 15.0) } else { g.heights }
+  let widths = if by_row || index > g.widths.len() { g.widths } else { splice(g.widths, index, delta, 10.0) }
   let freeze_rows = if by_row && index <= g.freeze_rows { g.freeze_rows + delta } else { g.freeze_rows }
   let freeze_cols = if !by_row && index <= g.freeze_cols { g.freeze_cols + delta } else { g.freeze_cols }
   Ok(Grid { name: g.name, rows, widths, heights, merges, validations, scales, filter: adjust(g.filter, by_row, index, delta)?, freeze_rows, freeze_cols })
@@ -753,8 +758,8 @@ async fn emit_rows(file: FileWriter, p: ox.Package, count: Int, generate: fn(Int
     let mut parts = ["<row r='" + i.to_string() + "'>"]
     for j in 0..<row.len() { parts = parts.push(cell_xml(address(i, j + 1)?, row[j])?) }
     let body = parts.push("</row>").join("")
-    if body.byte_len() > 1048576 {
-      return Err("row exceeds 1 MiB")
+    if body.byte_len() > 262144 {
+      return Err("row exceeds 256 KiB")
     }
     let e = ox.part(path, body)?
     (await io.write_bytes(stream, e.data))?
@@ -773,24 +778,60 @@ pub async fn write_rows(path: String, name: String, count: Int, generate: fn(Int
   }
   let file = await io.create_writer(path)?
   let result = await emit_rows(file, p, count, generate)
-  (await io.close_writer(file))?
-  result
+  let closed = await io.close_writer(file)
+  let value = result?
+  closed?
+  Ok(value)
 }
 
 async fn small_part(z: zip.ZipReader, e: zip.ZipEntry) -> Result[zip.Entry, String] effects { Async, FileSystem } {
-  if e.size > 2097152 {
-    return Err(e.name + ": metadata exceeds 2 MiB")
+  if e.size > 262144 {
+    return Err(e.name + ": metadata exceeds 256 KiB")
   }
   let reader = await zip.zip_open(z, e)?
-  let data = await io.read_to_end(reader, 2097152)
+  let data = await io.read_to_end(reader, 262144)
   let closed = await io.close_reader(reader)
   let entry = zip.entry(e.name, data?)?
   closed?
   Ok(entry)
 }
 
-// Only accept ordinary unprefixed UTF-8 worksheet rows. A token ending in
-// '>' can also be part of a text value, so keep all bytes until </row>.
+// read_until includes its delimiter. Keep reading when '>' is quoted
+// inside an attribute, but do not treat apostrophes in cell text as quotes.
+async fn token(reader: FileReader) -> Result[Option[String], String] effects { Async, FileSystem } {
+  let mut quote = ""
+  let mut chunks: Array[String] = []
+  let mut length = 0
+  loop {
+    let data = await io.read_until(reader, 62, 262144)?
+    if data.is_none() {
+      if chunks.is_empty() {
+        return Ok(None)
+      }
+      return Err("unterminated XML attribute")
+    }
+    let raw = bytes.from_utf8(data.unwrap())?
+    length += raw.byte_len()
+    if length > 262144 {
+      return Err("XML token exceeds 256 KiB")
+    }
+    chunks = chunks.push(raw)
+    let markup = if chunks.len() == 1 {
+      match raw.split_once("<") { Some((_, tail)) => tail, None => "" }
+    } else { raw }
+    if quote != "" || markup.contains("'") || markup.contains("\"") {
+      for c in markup.chars() {
+        if c != '\'' && c != '"' { continue }
+        if quote == "" { quote = c.to_string() }
+        else if quote == c.to_string() { quote = "" }
+      }
+    }
+    if quote == "" {
+      return Ok(Some(chunks.join("")))
+    }
+  }
+}
+
 async fn fold_xml[T](reader: FileReader, shared: Array[String], initial: T, step: fn(T, Int, Map[String, Cell]) -> Result[T, String]) -> Result[T, String] effects { Async, FileSystem } {
   let mut state = initial
   let mut previous = 0
@@ -799,38 +840,42 @@ async fn fold_xml[T](reader: FileReader, shared: Array[String], initial: T, step
   let mut pieces: Array[String] = []
   let mut length = 0
   loop {
-    let data = await io.read_until(reader, 62, 1048576)?
+    let data = await token(reader)?
     if data.is_none() { break }
-    let raw = bytes.from_utf8(data.unwrap())?
-    let tag = raw.trim()
-    if tag.contains("<!") {
+    let raw = data.unwrap()
+    if raw.contains("<!") {
       return Err("unsupported declaration, comment or CDATA")
     }
-    if !inside {
-      if tag == "<sheetData/>" || tag == "<sheetData />" { complete = true }
-      if tag == "<sheetData>" {
-        if complete {
-          return Err("multiple sheetData elements")
-        }
-        inside = true
+    let tag = match raw.split_once("<") {
+      Some((_, tail)) => tail.split_whitespace().get(0).unwrap_or("").replace("/>", "").replace(">", ""),
+      None => ""
+    }
+    let empty = raw.ends_with("/>")
+    if tag == "sheetData" {
+      if complete || inside {
+        return Err("multiple sheetData elements")
       }
+      inside = !empty
+      complete = empty
       continue
     }
-    if pieces.is_empty() && tag == "</sheetData>" {
+    if !inside { continue }
+    if pieces.is_empty() && tag == "/sheetData" {
       inside = false
       complete = true
       continue
     }
     let first = pieces.is_empty()
-    if first && !tag.starts_with("<row ") {
+    if first && tag != "row" {
       return Err("expected row with explicit index")
     }
-    length += raw.byte_len()
-    if length > 1048576 {
-      return Err("row exceeds 1 MiB")
+    let piece = if first { raw.trim() } else { raw }
+    length += piece.byte_len()
+    if length > 262144 {
+      return Err("row exceeds 256 KiB")
     }
-    pieces = pieces.push(raw)
-    if tag != "</row>" && !(first && tag.ends_with("/>")) { continue }
+    pieces = pieces.push(piece)
+    if tag != "/row" && !(first && empty) { continue }
     let row = xml.parse(pieces.join(""))?
     let i = row.attr("r").unwrap_or("").to_int().ok_or("invalid row")?
     if i <= previous || i > 1048576 {
@@ -861,7 +906,7 @@ async fn scan[T](file: FileReader, name: String, initial: T, step: fn(T, Int, Ma
   let mut catalog: Array[zip.Entry] = []
   let mut total = 0
   for e in z.entries {
-    if e.name == "[Content_Types].xml" || e.name.ends_with(".rels") {
+    if e.name.to_lower() == "[content_types].xml" || e.name.to_lower().ends_with(".rels") {
       total += e.size
       if total > 8388608 {
         return Err("metadata exceeds 8 MiB")
@@ -871,15 +916,26 @@ async fn scan[T](file: FileReader, name: String, initial: T, step: fn(T, Int, Ma
   }
   let manifest = ox.inspect(catalog)?
   let mut shared: Array[String] = []
-  for i in 0..<z.entries.len() {
-    let e = z.entries[i]
-    if e.name == manifest.main { catalog[i] = await small_part(z, e)? }
-    if manifest.types.get(e.name) == Some(ox.mime("spreadsheetml.sharedStrings")) {
-      let part = await small_part(z, e)?
-      for si in xml.parse(bytes.from_utf8(part.data)?)?.children_named("si") { shared = shared.push(rich(si)) }
+  let mut shared_path = ""
+  for link in manifest.links {
+    if link.source == manifest.main && link.kind == "sharedStrings" {
+      if shared_path != "" {
+        return Err("multiple shared strings relationships")
+      }
+      shared_path = link.target
     }
   }
-  let path = path_of(ox.inspect(catalog)?, name)?
+  let mut path = ""
+  for e in z.entries {
+    if e.name == manifest.main || e.name == shared_path {
+      let part = await small_part(z, e)?
+      let root = xml.parse(bytes.from_utf8(part.data)?)?
+      if e.name == manifest.main { path = path_in(manifest, root, name)? }
+      else {
+        for si in root.children_named("si") { shared = shared.push(rich(si)) }
+      }
+    }
+  }
   for e in z.entries {
     if e.name == path {
       let reader = await zip.zip_open(z, e)?
@@ -896,6 +952,8 @@ async fn scan[T](file: FileReader, name: String, initial: T, step: fn(T, Int, Ma
 pub async fn fold_rows[T](path: String, name: String, initial: T, step: fn(T, Int, Map[String, Cell]) -> Result[T, String]) -> Result[T, String] effects { Async, FileSystem } {
   let file = await io.open_reader(path)?
   let result = await scan(file, name, initial, step)
-  (await io.close_reader(file))?
-  result
+  let closed = await io.close_reader(file)
+  let value = result?
+  closed?
+  Ok(value)
 }

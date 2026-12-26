@@ -40,7 +40,8 @@ jobs:
           if [ ! -d "$RUNNER_TEMP/stage2" ]; then
             python3 scripts/selfhost_bootstrap.py --release --keep-stage2 "$RUNNER_TEMP/stage2"
           fi
-          SHIKI_STAGE2_DIR="$RUNNER_TEMP/stage2" cargo build --locked -p shiki-cli -p shiki-providers
+          SHIKI_STAGE2_DIR="$RUNNER_TEMP/stage2" cargo build --locked -p shiki-cli --bin shiki
+          cargo build --locked --release -p shiki-providers -p shiki-host-providers
           target/debug/shiki --version --verbose | grep 'stage2-embedded: true'
           echo "$dir/target/debug" >> "$GITHUB_PATH"
       - name: Validate package

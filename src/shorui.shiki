@@ -1,0 +1,189 @@
+module shorui
+
+import ooxml as ox
+import std.xml
+import std.archive as zip
+
+pub struct Run { pub text: String, pub bold: Bool = false, pub italic: Bool = false }
+pub struct Paragraph { pub runs: Array[Run], pub level: Int = 0 }
+pub struct Page {
+  pub width: Int = 11906, pub height: Int = 16838, pub margin: Int = 1440,
+  pub header: String = "", pub footer: String = "", pub page_numbers: Bool = false,
+}
+pub enum Block { BreakPage, Hyperlink(String, String), Picture(Array[Int], Int, Int), Items(Array[String], Bool), Para(Paragraph), Table(Array[Array[String]]) }
+pub struct Document { pub blocks: Array[Block] = [] }
+
+pub fn document() -> Document { Document { .. } }
+
+pub fn append(d: Document, p: Paragraph) -> Document { Document { blocks: d.blocks.push(Para(p)) } }
+
+pub fn append_heading(d: Document, s: String, level: Int) -> Document {
+  append(d, Paragraph { runs: [Run { text: s, .. }], level })
+}
+
+pub fn append_text(d: Document, s: String) -> Document {
+  append(d, Paragraph { runs: [Run { text: s, .. }], .. })
+}
+
+pub fn append_table(d: Document, rows: Array[Array[String]]) -> Document {
+  Document { blocks: d.blocks.push(Table(rows)) }
+}
+
+fn text_xml(value: String) -> String {
+  let lines = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  let mut out = ""
+  for i in 0..<lines.len() {
+    if i > 0 { out += "<w:br/>" }
+    out += "<w:t xml:space='preserve'>" + xml.escape(lines[i]) + "</w:t>"
+  }
+  out
+}
+
+fn paragraph(p: Paragraph) -> Result[String, String] {
+  if p.level < 0 || p.level > 9 {
+    return Err("heading level outside 1..9")
+  }
+  let mut body = "<w:p>"
+  if p.level > 0 {
+    body += "<w:pPr><w:pStyle w:val='Heading" + p.level.to_string() + "'/><w:keepNext/><w:outlineLvl w:val='" + (p.level - 1).to_string() + "'/></w:pPr>"
+  }
+  for run in p.runs {
+    body += "<w:r><w:rPr>"
+    if run.bold { body += "<w:b/>" }
+    if run.italic { body += "<w:i/>" }
+    body += "</w:rPr>"
+    body += text_xml(run.text)
+    body += "</w:r>"
+  }
+  Ok(body + "</w:p>")
+}
+
+fn table(rows: Array[Array[String]], available: Int) -> Result[String, String] {
+  if rows.is_empty() || rows[0].is_empty() {
+    return Err("empty table")
+  }
+  if rows[0].len() > available {
+    return Err("table too wide")
+  }
+  let width = (available / rows[0].len()).to_string()
+  let mut body = "<w:tbl><w:tblPr><w:tblW w:w='" + available.to_string() + "' w:type='dxa'/><w:tblBorders>"
+  for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+    body += "<w:" + side + " w:val='single' w:sz='4' w:color='B5C8D3'/>"
+  }
+  body += "</w:tblBorders></w:tblPr><w:tblGrid>"
+  for col in rows[0] { body += "<w:gridCol w:w='" + width + "'/>" }
+  body += "</w:tblGrid>"
+  for i in 0..<rows.len() {
+    if rows[i].len() != rows[0].len() {
+      return Err("ragged table")
+    }
+    body += "<w:tr>"
+    for s in rows[i] {
+      body += "<w:tc><w:tcPr><w:tcW w:w='" + width + "' w:type='dxa'/>"
+      if i == 0 { body += "<w:shd w:val='clear' w:fill='DCEEF0'/>" }
+      body += "</w:tcPr>" + paragraph(Paragraph { runs: [Run { text: s, bold: i == 0, .. }], .. })? + "</w:tc>"
+    }
+    body += "</w:tr>"
+  }
+  Ok(body + "</w:tbl>")
+}
+
+pub fn build(d: Document) -> Result[ox.Package, String] {
+  build_page(d, Page { .. })
+}
+
+pub fn build_page(d: Document, page: Page) -> Result[ox.Package, String] {
+  if page.margin < 0 || page.width < 1 || page.width > 31680 || page.height < 1 || page.height > 31680 || page.margin >= page.width / 2 || page.margin >= page.height / 2 {
+    return Err("invalid page dimensions")
+  }
+  let main = "word/document.xml"
+  let path = "word/styles.xml"
+  let mut types = [(main, "wordprocessingml.document.main"), (path, "wordprocessingml.styles")]
+  let mut parts: Array[zip.Entry] = []
+  let mut links = ox.rel("rId1", "styles", "styles.xml")
+  let ns = " xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main' xmlns:r='" + ox.office() + "'"
+  let mut body = "<w:document" + ns + "><w:body>"
+  let mut lists = 0
+  let mut numbering = ""
+  for i in 0..<d.blocks.len() {
+    let id = (i + 2).to_string()
+    let rid = "rId" + id
+    match d.blocks[i] {
+      Para(p) => { body += paragraph(p)? },
+      Table(rows) => { body += table(rows, page.width - 2 * page.margin)? },
+      BreakPage => { body += "<w:p><w:r><w:br w:type='page'/></w:r></w:p>" },
+      Hyperlink(label, url) => {
+        if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("mailto:") {
+          return Err("unsupported hyperlink")
+        }
+        links += "<Relationship Id='" + rid + "' Type='" + ox.office() + "/hyperlink' TargetMode='External' Target='" + xml.escape(url) + "'/>"
+        body += "<w:p><w:hyperlink r:id='" + rid + "'><w:r><w:rPr><w:color w:val='006BA0'/><w:u w:val='single'/></w:rPr>" + text_xml(label) + "</w:r></w:hyperlink></w:p>"
+      },
+      Items(items, ordered) => {
+        if items.is_empty() { continue }
+        lists += 1
+        let num = lists.to_string()
+        let fmt = if ordered { "decimal" } else { "bullet" }
+        let mark = if ordered { "%1." } else { "•" }
+        numbering += "<w:abstractNum w:abstractNumId='" + num + "'><w:lvl w:ilvl='0'><w:start w:val='1'/><w:numFmt w:val='" + fmt + "'/><w:lvlText w:val='" + mark + "'/><w:pPr><w:ind w:left='720' w:hanging='360'/></w:pPr></w:lvl></w:abstractNum>"
+        for item in items {
+          body += "<w:p><w:pPr><w:numPr><w:ilvl w:val='0'/><w:numId w:val='" + num + "'/></w:numPr></w:pPr><w:r>" + text_xml(item) + "</w:r></w:p>"
+        }
+      },
+      Picture(data, w, h) => {
+        let ext = ox.image_extension(data)?
+        if w <= 0 || h <= 0 || w > (page.width - 2 * page.margin) * 635 || h > (page.height - 2 * page.margin) * 635 {
+          return Err("image outside page")
+        }
+        let file = "media/image" + id + ext
+        links += ox.rel(rid, "image", file)
+        parts = parts.push(zip.entry("word/" + file, data)?)
+        let extent = " cx='" + w.to_string() + "' cy='" + h.to_string() + "'"
+        body += "<w:p><w:r><w:drawing><wp:inline xmlns:wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing' xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main' xmlns:pic='http://schemas.openxmlformats.org/drawingml/2006/picture'><wp:extent" + extent + "/><wp:docPr id='" + id + "' name='Picture " + id + "'/><a:graphic><a:graphicData uri='http://schemas.openxmlformats.org/drawingml/2006/picture'><pic:pic><pic:nvPicPr><pic:cNvPr id='0' name='" + file + "'/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed='" + rid + "'/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x='0' y='0'/><a:ext" + extent + "/></a:xfrm><a:prstGeom prst='rect'><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+      },
+    }
+  }
+  if lists > 0 {
+    for i in 1..<(lists + 1) {
+      let num = i.to_string()
+      numbering += "<w:num w:numId='" + num + "'><w:abstractNumId w:val='" + num + "'/></w:num>"
+    }
+    parts = parts.push(ox.part("word/numbering.xml", "<w:numbering" + ns + ">" + numbering + "</w:numbering>")?)
+    links += ox.rel("rNumber", "numbering", "numbering.xml")
+    types = types.push(("word/numbering.xml", "wordprocessingml.numbering"))
+  }
+  body += "<w:sectPr>"
+  if page.header != "" {
+    links += ox.rel("rHeader", "header", "header1.xml")
+    types = types.push(("word/header1.xml", "wordprocessingml.header"))
+    parts = parts.push(ox.part("word/header1.xml", "<w:hdr" + ns + "><w:p><w:r>" + text_xml(page.header) + "</w:r></w:p></w:hdr>")?)
+    body += "<w:headerReference w:type='default' r:id='rHeader'/>"
+  }
+  if page.footer != "" || page.page_numbers {
+    let field = if page.page_numbers { "<w:fldSimple w:instr='PAGE'><w:r><w:t>1</w:t></w:r></w:fldSimple>" } else { "" }
+    links += ox.rel("rFooter", "footer", "footer1.xml")
+    types = types.push(("word/footer1.xml", "wordprocessingml.footer"))
+    parts = parts.push(ox.part("word/footer1.xml", "<w:ftr" + ns + "><w:p><w:r>" + text_xml(page.footer) + "</w:r>" + field + "</w:p></w:ftr>")?)
+    body += "<w:footerReference w:type='default' r:id='rFooter'/>"
+  }
+  let edge = (if page.margin < 1440 { page.margin / 2 } else { 720 }).to_string()
+  let m = page.margin.to_string()
+  let orient = if page.width > page.height { "landscape" } else { "portrait" }
+  body += "<w:pgSz w:w='" + page.width.to_string() + "' w:h='" + page.height.to_string() + "' w:orient='" + orient + "'/><w:pgMar w:top='" + m + "' w:right='" + m + "' w:bottom='" + m + "' w:left='" + m + "' w:header='" + edge + "' w:footer='" + edge + "' w:gutter='0'/></w:sectPr></w:body></w:document>"
+  let mut styles = "<w:styles" + ns + "><w:style w:type='paragraph' w:default='1' w:styleId='Normal'><w:name w:val='Normal'/></w:style>"
+  for i in 1..<10 {
+    let level = i.to_string()
+    styles += "<w:style w:type='paragraph' w:styleId='Heading" + level + "'><w:name w:val='heading " + level + "'/><w:basedOn w:val='Normal'/><w:next w:val='Normal'/><w:qFormat/><w:pPr><w:outlineLvl w:val='" + (i - 1).to_string() + "'/></w:pPr><w:rPr><w:b/><w:color w:val='19465A'/><w:sz w:val='" + (42 - 2 * i).to_string() + "'/></w:rPr></w:style>"
+  }
+  parts = parts.push(ox.part(main, body)?).push(ox.part(path, styles + "</w:styles>")?).push(ox.rels("word/_rels/document.xml.rels", links)?)
+  ox.create(main, parts, types)
+}
+
+pub fn append_block(d: Document, block: Block) -> Document { Document { blocks: d.blocks.push(block) } }
+
+pub fn paragraphs(p: ox.Package) -> Result[Array[String], String] {
+  let body = ox.element(p, p.main)?.first_child("w:body").ok_or("not a Word document")?
+  let mut lines: Array[String] = []
+  for para in body.children_named("w:p") { lines = lines.push(ox.text_nodes(para, "w:t").join("")) }
+  Ok(lines)
+}

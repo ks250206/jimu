@@ -1,0 +1,68 @@
+import jimu.ooxml as ox
+import jimu.masu as x
+import jimu.shorui as w
+import jimu.emaku as p
+import std.fs
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let source = await ox.open("input.xlsx")?
+  let edited = x.set_cell(source, "集計", "B2", x.Number(2.5))?
+  (await ox.save(edited, "updated.xlsx"))?
+  let rows = x.table(x.sheet(edited, "集計")?, "A1", "B3")?
+  let title = "試料別の平均値"
+  let heading = w.append_heading(w.document(), title, 1)
+  let report = w.append_text(heading, " 測定結果 \n単位は V です。")
+  (await ox.save(w.build(w.append_table(report, rows))?, "report.docx"))?
+  let first = p.add_text(p.slide(), p.mm(22, 15, 290, 22), title)
+  let deck = p.add_slide(p.presentation(), p.add_table(first, p.mm(22, 50, 290, 84), rows))
+  let png = await fs.read_bytes("chart.png")?
+  let second = p.add_picture(p.slide(), p.mm(30, 25, 270, 135), png)
+  (await ox.save(p.build(p.add_slide(deck, second))?, "slides.pptx"))?
+  let bindings = [("title", "分析 & 結果")]
+  let header = x.Field { value: x.Text("{{title}}"), style: 1, .. }
+  let grid = x.Grid { name: "分析", rows: [[header], [x.Field { value: x.date_value("2026-02-28")?, style: 2, .. }, x.Field { value: x.Number(0.25), style: 3, .. }], [x.Field { formula: "=B2*100", .. }]], widths: [20.0, 14.0], heights: [24.0], merges: ["A1:B1"], freeze_rows: 1, filter: "A2:B3", validations: [("B2:B20", x.Between(0.0, 1.0)), ("C2:C20", x.Choices(["合格", "再確認"]))], scales: [x.ColorScale { area: "B2:B20", low: "F9BD66", high: "00776F" }], .. }
+  let styles = [x.Style { bold: true, color: "FFFFFF", fill: "19465A", align: "center", border: true, .. }, x.Style { format: "yyyy-mm-dd", .. }, x.Style { format: "0.0%", .. }]
+  let multi = x.build([grid, x.Grid { name: "別紙", rows: [], .. }], styles)?
+  let extra = x.put_cell(multi, "別紙", "B3", x.Text("追加"))?
+  (await ox.save(ox.render(extra, bindings)?, "styled.xlsx"))?
+  let items = w.append_block(w.append_heading(w.document(), "{{title}}", 1), w.Items(["A", "B"], false))
+  let link = w.append_block(items, w.Hyperlink("Shiki", "https://github.com/ks250206/shiki-lang"))
+  let illustrated = w.append_block(link, w.Picture(png, 3600000, 1800000))
+  let page = w.Page { header: "{{title}}", footer: "Page ", page_numbers: true, .. }
+  (await ox.save(ox.render(w.build_page(illustrated, page)?, bindings)?, "styled.docx"))?
+  let base = p.add_shape(p.slide(), p.mm(10, 10, 220, 40), "roundRect", "19465A")
+  let caption = p.add_styled(base, p.mm(18, 17, 200, 26), "{{title}}", p.TextStyle { points: 28, color: "FFFFFF", bold: true, .. })
+  let custom = p.build_sized(p.add_slide(p.presentation(), caption), 9144000, 6858000)?
+  (await ox.save(ox.render(custom, bindings)?, "styled.pptx"))?
+  (await x.write_rows("stream.xlsx", "記録", 12, fn(i: Int) { [x.Number(i.to_f64()), x.Text("α>β")] }))?
+  let total = await x.fold_rows("stream.xlsx", "記録", 0.0, fn(total: F64, i: Int, cells: Map[String, x.Cell]) -> Result[F64, String] {
+    let cell = cells.get("A" + i.to_string()).ok_or("missing number")?
+    match cell.value { x.Number(v) => Ok(total + v), _ => Err("unexpected cell") }
+  })?
+  assert total == 78.0
+  let first_row = await x.fold_rows("input.xlsx", "集計", "", fn(label: String, i: Int, cells: Map[String, x.Cell]) -> Result[String, String] {
+    if i == 1 {
+      return Ok(x.display(cells.get("A1").ok_or("missing header")?.value))
+    }
+    Ok(label)
+  })?
+  assert first_row == "試料"
+  if await fs.exists("spaces.xlsx")? {
+    let read = fn(acc: Int, i: Int, cells: Map[String, x.Cell]) -> Result[Int, String] {
+      if cells.get("A1").ok_or("missing A1")?.value != x.Number(42.0) {
+        return Err("unexpected value")
+      }
+      Ok(acc + 1)
+    }
+    assert await x.fold_rows("spaces.xlsx", "集計", 0, read)? == 1
+    assert (await x.fold_rows("duplicate.xlsx", "集計", 0, read)).is_err()
+    assert (await x.fold_rows("oversize.xlsx", "集計", 0, read)).is_err()
+    assert (await ox.open("oversize.xlsx")).is_err()
+    let jpeg = await fs.read_bytes("photo.jpg")?
+    let pic = w.append_block(w.document(), w.Picture(jpeg, 360000, 180000))
+    (await ox.save(w.build(pic)?, "photo.docx"))?
+    let slide = p.add_picture(p.slide(), p.mm(1, 1, 10, 5), jpeg)
+    (await ox.save(p.build(p.add_slide(p.presentation(), slide))?, "photo.pptx"))?
+  }
+  Ok(())
+}

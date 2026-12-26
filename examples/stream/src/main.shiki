@@ -1,0 +1,16 @@
+import jimu.masu as x
+async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
+  let mut text = "日本語"
+  for i in 0..<10 { text += text }
+  (await x.write_rows("large.xlsx", "rows", 256, fn(i: Int) { [x.Number(i.to_f64()), x.Text(text)] }))?
+  let result = await x.fold_rows("large.xlsx", "rows", 0, fn(n: Int, i: Int, cells: Map[String, x.Cell]) -> Result[Int, String] {
+    let s = cells.get("B" + i.to_string()).ok_or("missing")?
+    if x.display(s.value) != text {
+      return Err("corrupt")
+    }
+    Ok(n + i)
+  })?
+  assert result == 32896
+  println(result)
+  Ok(())
+}

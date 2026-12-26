@@ -1,0 +1,16 @@
+import jimu.masu as x
+import jimu.emaku as p
+import jimu.shorui as w
+import jimu.ooxml as ox
+
+fn report() -> Result[ox.Package, String] {
+  let book = x.workbook("集計", [[x.Text("試料"), x.Text("平均値")], [x.Text("A"), x.Number(2.5)]])?
+  let rows = x.table(x.sheet(book, "集計")?, "A1", "B2")?
+  let doc = w.append_heading(w.document(), "測定結果", 1)
+  w.build(w.append_table(doc, rows))
+}
+
+@test fn report_example() {
+  let doc = report().unwrap()
+  assert ox.element(doc, doc.main).unwrap().text_content() == "測定結果試料平均値A2.5"
+}

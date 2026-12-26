@@ -1,0 +1,959 @@
+module masu
+
+import ooxml as ox
+import std.xml
+import std.bytes
+import std.archive as zip
+import std.regex
+import std.time
+import std.io
+import std.fs
+
+pub enum Value { Blank, Text(String), Number(F64), Boolean(Bool), ErrorCode(String) }
+pub struct Cell { pub value: Value, pub formula: Option[String] = None }
+pub struct Sheet { pub path: String, pub cells: Map[String, Cell] }
+
+pub fn address(row: Int, col: Int) -> Result[String, String] {
+  if row < 1 || row > 1048576 || col < 1 || col > 16384 {
+    return Err("address outside worksheet")
+  }
+  let mut n = col
+  let mut letters = ""
+  while n > 0 {
+    n -= 1
+    letters = (65 + n % 26).to_char().unwrap().to_string() + letters
+    n = n / 26
+  }
+  Ok(letters + row.to_string())
+}
+
+fn position(s: String) -> Result[(Int, Int), String] {
+  let mut col = 0
+  let mut row = 0
+  for c in s.chars() {
+    let k = c.to_int()
+    if k >= 65 && k <= 90 && row == 0 { col = col * 26 + k - 64 }
+    else if k >= 48 && k <= 57 && col > 0 && (row > 0 || k != 48) { row = row * 10 + k - 48 }
+    else {
+      return Err("invalid A1: " + s)
+    }
+    if col > 16384 || row > 1048576 {
+      return Err("out of bounds: " + s)
+    }
+  }
+  if row == 0 {
+    return Err("missing row: " + s)
+  }
+  Ok((row, col))
+}
+
+fn rich(el: xml.Element) -> String {
+  let mut out = ""
+  for node in el.children {
+    match node {
+      xml.El(e) => {
+        if e.name == "t" { out += e.text_content() }
+        if e.name == "r" { out += rich(e) }
+      },
+      _ => (),
+    }
+  }
+  out
+}
+
+fn read_value(el: xml.Element, shared: Array[String], at: String) -> Result[Value, String] {
+  let kind = el.attr("t").unwrap_or("n")
+  if kind == "inlineStr" {
+    return Ok(match el.first_child("is") { Some(v) => Text(rich(v)), None => Blank })
+  }
+  let v = el.first_child("v")
+  if v.is_none() {
+    return Ok(Blank)
+  }
+  let raw = v.unwrap().text_content()
+  if raw == "" && kind == "n" {
+    return Ok(Blank)
+  }
+  match kind {
+    "s" => Ok(Text(shared.get(raw.to_int().ok_or(at)?).ok_or(at + ": bad shared string")?)),
+    "str" => Ok(Text(raw)),
+    "d" => Ok(Text(raw)),
+    "n" => {
+      let x = raw.to_f64().ok_or(at + ": invalid number")?
+      if x.is_finite() { Ok(Number(x)) } else { Err(at + ": nonfinite number") }
+    },
+    "b" => if raw == "0" || raw == "1" { Ok(Boolean(raw == "1")) } else { Err(at + ": invalid boolean") },
+    "e" => Ok(ErrorCode(raw)),
+    _ => Err(at + ": unsupported cell type " + kind),
+  }
+}
+
+fn path_of(p: ox.Package, name: String) -> Result[String, String] {
+  path_in(p, ox.element(p, p.main)?, name)
+}
+
+fn path_in(p: ox.Package, wb: xml.Element, name: String) -> Result[String, String] {
+  let sheets = wb.first_child("sheets").ok_or(p.main + ": missing sheets")?
+  for s in sheets.children_named("sheet") {
+    if s.attr("name") == Some(name) {
+      return ox.target(p, p.main, s.attr("r:id").ok_or(name)?, "worksheet")
+    }
+  }
+  Err("unknown sheet: " + name)
+}
+
+pub fn sheet(p: ox.Package, name: String) -> Result[Sheet, String] {
+  let path = path_of(p, name)?
+  let mut shared: Array[String] = []
+  for link in p.links {
+    if link.source == p.main && link.kind == "sharedStrings" {
+      for si in ox.element(p, link.target)?.children_named("si") { shared = shared.push(rich(si)) }
+    }
+  }
+  let data = ox.element(p, path)?.first_child("sheetData").ok_or(path + ": missing sheetData")?
+  let mut cells: Map[String, Cell] = Map.new()
+  for row in data.children_named("row") {
+    for el in row.children_named("c") {
+      let refname = el.attr("r").ok_or(path + ": missing reference")?
+      let at = path + "!" + refname
+      let _ = position(refname)?
+      if cells.get(refname).is_some() {
+        return Err(at + ": duplicate")
+      }
+      let formula = match el.first_child("f") { Some(f) => Some(f.text_content()), None => None }
+      cells = cells.insert(refname, Cell { value: read_value(el, shared, at)?, formula })
+    }
+  }
+  Ok(Sheet { path, cells })
+}
+
+pub fn read_range(s: Sheet, start: String, end: String) -> Result[Array[Array[Cell]], String] {
+  let (y, x) = position(start)?
+  let (bottom, right) = position(end)?
+  if bottom < y || right < x || (bottom - y + 1) * (right - x + 1) > 1048576 {
+    return Err("invalid range")
+  }
+  let mut rows: Array[Array[Cell]] = []
+  for r in y..<(bottom + 1) {
+    let mut row: Array[Cell] = []
+    for c in x..<(right + 1) {
+      row = row.push(s.cells.get(address(r, c)?).unwrap_or(Cell { value: Blank, .. }))
+    }
+    rows = rows.push(row)
+  }
+  Ok(rows)
+}
+
+pub fn display(v: Value) -> String {
+  match v { Blank => "", Text(s) => s, Number(x) => x.to_string(), Boolean(b) => if b { "TRUE" } else { "FALSE" }, ErrorCode(s) => s }
+}
+
+pub fn table(s: Sheet, start: String, end: String) -> Result[Array[Array[String]], String] {
+  let mut out: Array[Array[String]] = []
+  for row in read_range(s, start, end)? {
+    out = out.push(row.iter().map(fn(c: Cell) { display(c.value) }).collect())
+  }
+  Ok(out)
+}
+
+fn cell_xml(at: String, v: Value) -> Result[String, String] {
+  let body = match v {
+    Blank => "/>",
+    Text(s) => " t=\"inlineStr\"><is><t xml:space=\"preserve\">" + xml.escape(s) + "</t></is></c>",
+    Number(x) => {
+      if !x.is_finite() {
+        return Err(at + ": non-finite number")
+      }
+      "><v>" + x.to_string() + "</v></c>"
+    },
+    Boolean(b) => " t=\"b\"><v>" + (if b { "1" } else { "0" }) + "</v></c>",
+    ErrorCode(s) => " t=\"e\"><v>" + xml.escape(s) + "</v></c>",
+  }
+  Ok("<c r=\"" + at + "\"" + body)
+}
+
+fn check_name(name: String) -> Result[Unit, String] {
+  let mut count = 0
+  for c in name.chars() {
+    if "[]:*?/\\".contains(c.to_string()) {
+      return Err("invalid sheet name")
+    }
+    count += if c.to_int() > 65535 { 2 } else { 1 }
+  }
+  if count == 0 || count > 31 || name.starts_with("'") || name.ends_with("'") {
+    return Err("invalid sheet name")
+  }
+  Ok(())
+}
+
+pub fn workbook(name: String, rows: Array[Array[Value]]) -> Result[ox.Package, String] {
+  check_name(name)?
+  let ns = " xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+  let wb = "<workbook" + ns + " xmlns:r=\"" + ox.office() + "\"><sheets><sheet name=\"" + xml.escape(name) + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+  let mut data = "<worksheet" + ns + "><sheetData>"
+  for i in 0..<rows.len() {
+    data += "<row r=\"" + (i + 1).to_string() + "\">"
+    for j in 0..<rows[i].len() { data += cell_xml(address(i + 1, j + 1)?, rows[i][j])? }
+    data += "</row>"
+  }
+  let main = "xl/workbook.xml"
+  let path = "xl/worksheets/sheet1.xml"
+  ox.create(main, [ox.part(main, wb)?, ox.part(path, data + "</sheetData></worksheet>")?, ox.rels("xl/_rels/workbook.xml.rels", ox.rel("rId1", "worksheet", "worksheets/sheet1.xml"))?], [(main, "spreadsheetml.sheet.main"), (path, "spreadsheetml.worksheet")])
+}
+
+fn attrs(el: xml.Element, skip: Array[String]) -> Array[(String, String)] {
+  el.attrs.iter().filter(fn(p: (String, String)) { !skip.contains(p.0) }).collect()
+}
+
+// Rewrite only the selected cell. Unrecognized children of that cell cannot
+// safely be moved across a value or formula replacement.
+fn simple_value(el: xml.Element) -> Bool {
+  if !["is", "v", "f", "t"].contains(el.name) {
+    return false
+  }
+  for (name, value) in el.attrs {
+    if el.name != "t" || name != "xml:space" {
+      return false
+    }
+  }
+  for node in el.children {
+    match node {
+      xml.El(child) => {
+        if el.name != "is" || child.name != "t" || !simple_value(child) {
+          return false
+        }
+      },
+      _ => (),
+    }
+  }
+  true
+}
+
+fn rewrite(el: xml.Element, refname: String, replacement: xml.Element) -> Result[(xml.Element, Int), String] {
+  if el.name == "c" && el.attr("r") == Some(refname) {
+    for node in el.children {
+      match node {
+        xml.El(child) => {
+          if !simple_value(child) {
+            return Err(refname + ": unsupported child " + child.name)
+          }
+        },
+        _ => (),
+      }
+    }
+    let mut kept = attrs(el, ["t"])
+    if replacement.attr("t").is_some() { kept = kept.push(("t", replacement.attr("t").unwrap())) }
+    return Ok((xml.Element { name: "c", attrs: kept, children: replacement.children }, 1))
+  }
+  let mut children: Array[xml.Node] = []
+  let mut count = 0
+  for node in el.children {
+    match node {
+      xml.El(child) => {
+        if ["sheetData", "row", "c"].contains(child.name) {
+          let (updated, n) = rewrite(child, refname, replacement)?
+          count += n
+          children = children.push(xml.El(updated))
+        } else { children = children.push(node) }
+      },
+      _ => { children = children.push(node) },
+    }
+  }
+  Ok((xml.Element { name: el.name, attrs: el.attrs, children }, count))
+}
+
+pub fn set_cell(p: ox.Package, name: String, refname: String, value: Value) -> Result[ox.Package, String] {
+  edit(p, name, refname, cell_xml(refname, value)?, false)
+}
+
+pub fn put_cell(p: ox.Package, name: String, at: String, value: Value) -> Result[ox.Package, String] {
+  edit(p, name, at, cell_xml(at, value)?, true)
+}
+
+pub fn put_formula(p: ox.Package, name: String, at: String, formula: String) -> Result[ox.Package, String] {
+  edit(p, name, at, formula_xml(at, formula)?, true)
+}
+
+fn edit(p: ox.Package, name: String, refname: String, body: String, create: Bool) -> Result[ox.Package, String] {
+  let path = path_of(p, name)?
+  let (row, col) = position(refname)?
+  for link in p.links {
+    if link.kind == "calcChain" {
+      return Err(path + "!" + refname + ": cannot safely preserve calculation chain")
+    }
+  }
+  let replacement = xml.parse(body)?
+  let mut entries = p.entries
+  for i in 0..<entries.len() {
+    let part = entries[i].name
+    if part != path && part != p.main { continue }
+    let raw = bytes.from_utf8(entries[i].data)?
+    if ox.loses_markup(raw) {
+      return Err(part + ": cannot preserve comment or processing instruction")
+    }
+    let el = xml.parse(raw)?
+    if part == path {
+      if let Some(merges) = el.first_child("mergeCells") {
+        for m in merges.children_named("mergeCell") {
+          let b = bounds(m.attr("ref").ok_or("missing merge range")?)?
+          if row >= b.0 && row <= b.2 && col >= b.1 && col <= b.3 && (row != b.0 || col != b.1) {
+            return Err(refname + ": edit the top-left cell of a merge")
+          }
+        }
+      }
+      let (edited, count) = rewrite(el, refname, replacement)?
+      if count == 0 && create {
+        let inserted = insert_cell(el, row, col, replacement)?
+        entries[i] = ox.part(part, inserted.to_string())?
+        continue
+      }
+      if count != 1 {
+        return Err(path + "!" + refname + ": expected one existing cell")
+      }
+      entries[i] = ox.part(part, edited.to_string())?
+    } else { entries[i] = ox.part(part, ox.recalc(el).to_string())? }
+  }
+  ox.inspect(entries)
+}
+
+pub fn sheet_names(p: ox.Package) -> Result[Array[String], String] {
+  let sheets = ox.element(p, p.main)?.first_child("sheets").ok_or("not a workbook")?
+  let mut names: Array[String] = []
+  for s in sheets.children_named("sheet") { names = names.push(s.attr("name").ok_or("unnamed sheet")?) }
+  Ok(names)
+}
+
+pub struct Style {
+  pub font: String = "Calibri", pub size: Int = 11, pub bold: Bool = false, pub italic: Bool = false,
+  pub color: String = "000000", pub fill: String = "", pub border: Bool = false,
+  pub align: String = "general", pub wrap: Bool = false, pub format: String = "",
+}
+
+pub struct Field {
+  pub value: Value = Blank,
+  pub formula: String = "",
+  pub style: Int = 0,
+}
+
+pub enum Validation { Choices(Array[String]), Between(F64, F64) }
+pub struct ColorScale { pub area: String, pub low: String, pub high: String }
+
+pub struct Grid {
+  pub name: String,
+  pub rows: Array[Array[Field]],
+  pub widths: Array[F64] = [],
+  pub heights: Array[F64] = [],
+  pub merges: Array[String] = [],
+  pub validations: Array[(String, Validation)] = [],
+  pub scales: Array[ColorScale] = [],
+  pub filter: String = "",
+  pub freeze_rows: Int = 0,
+  pub freeze_cols: Int = 0,
+}
+
+// Excel 1900 dates include a fictitious leap day after February 28.
+pub fn date_value(iso: String) -> Result[Value, String] {
+  let d = time.date(iso)?
+  let n = time.days_between(time.date("1899-12-31")?, d)?
+  if n < 1 {
+    return Err("expected a date from 1900 onwards")
+  }
+  Ok(Number((if n >= 60 { n + 1 } else { n }).to_f64()))
+}
+
+pub fn time_value(h: Int, m: Int, s: Int) -> Result[Value, String] {
+  if h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 {
+    return Err("invalid time")
+  }
+  Ok(Number((h * 3600 + m * 60 + s).to_f64() / 86400.0))
+}
+
+fn styles_xml(styles: Array[Style]) -> Result[String, String] {
+  let mut formats = ""
+  let mut fonts = ""
+  let mut fills = "<fill><patternFill patternType='none'/></fill><fill><patternFill patternType='gray125'/></fill>"
+  let mut xfs = ""
+  let mut nf = 0
+  let mut fill_count = 2
+  for i in 0..<styles.len() {
+    let s = styles[i]
+    if !ox.rgb(s.color) || (s.fill != "" && !ox.rgb(s.fill)) || s.size < 1 || s.size > 409 || !["general", "left", "center", "right", "justify"].contains(s.align) {
+      return Err("invalid style " + i.to_string())
+    }
+    fonts += "<font><name val='" + xml.escape(s.font) + "'/><sz val='" + s.size.to_string() + "'/><color rgb='FF" + s.color + "'/>"
+    if s.bold { fonts += "<b/>" }
+    if s.italic { fonts += "<i/>" }
+    fonts += "</font>"
+    let mut fmt = 0
+    if s.format != "" {
+      fmt = 164 + nf
+      formats += "<numFmt numFmtId='" + fmt.to_string() + "' formatCode='" + xml.escape(s.format) + "'/>"
+      nf += 1
+    }
+    let mut fill = 0
+    if s.fill != "" {
+      fill = fill_count
+      fill_count += 1
+      fills += "<fill><patternFill patternType='solid'><fgColor rgb='FF" + s.fill + "'/><bgColor indexed='64'/></patternFill></fill>"
+    }
+    xfs += "<xf xfId='0' fontId='" + i.to_string() + "' fillId='" + fill.to_string() + "' borderId='" + (if s.border { "1" } else { "0" }) + "' numFmtId='" + fmt.to_string() + "' applyFont='1' applyFill='1' applyBorder='1' applyNumberFormat='1' applyAlignment='1'><alignment horizontal='" + s.align + "' vertical='center' wrapText='" + (if s.wrap { "1" } else { "0" }) + "'/></xf>"
+  }
+  let n = styles.len().to_string()
+  let borders = "<borders count='2'><border/><border><left style='thin'/><right style='thin'/><top style='thin'/><bottom style='thin'/><diagonal/></border></borders>"
+  Ok("<styleSheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><numFmts count='" + nf.to_string() + "'>" + formats + "</numFmts><fonts count='" + n + "'>" + fonts + "</fonts><fills count='" + fill_count.to_string() + "'>" + fills + "</fills>" + borders + "<cellStyleXfs count='1'><xf numFmtId='0' fontId='0' fillId='0' borderId='0'/></cellStyleXfs><cellXfs count='" + n + "'>" + xfs + "</cellXfs><cellStyles count='1'><cellStyle name='Normal' xfId='0' builtinId='0'/></cellStyles></styleSheet>")
+}
+
+fn formula_xml(at: String, expression: String) -> Result[String, String] {
+  let s = expression.trim()
+  let f = if s.starts_with("=") { s.substring(1, s.len()).unwrap() } else { s }
+  if f.is_empty() || f.len() > 8192 {
+    return Err(at + ": invalid formula")
+  }
+  Ok("<c r=\"" + at + "\"><f>" + xml.escape(f) + "</f></c>")
+}
+
+fn bounds(refname: String) -> Result[(Int, Int, Int, Int), String] {
+  let parts = refname.split(":")
+  if parts.len() != 2 {
+    return Err("expected A1:B2 range")
+  }
+  let (y, x) = position(parts[0])?
+  let (b, r) = position(parts[1])?
+  if y > b || x > r {
+    return Err("inverted range " + refname)
+  }
+  Ok((y, x, b, r))
+}
+
+fn validation_xml(area: String, rule: Validation) -> Result[String, String] {
+  let _ = bounds(area)?
+  let start = "<dataValidation sqref='" + area + "' allowBlank='1' showErrorMessage='1' errorStyle='stop' "
+  match rule {
+    Choices(items) => {
+      let mut units = 0
+      for item in items {
+        if item.trim().is_empty() || item.contains(",") || item.contains("\"") || item.contains("\n") || item.contains("\r") {
+          return Err(area + ": invalid list item")
+        }
+        for c in item.chars() { units += if c.to_int() > 65535 { 2 } else { 1 } }
+      }
+      if items.is_empty() || units + items.len() - 1 > 255 {
+        return Err(area + ": invalid list length")
+      }
+      Ok(start + "type='list'><formula1>&quot;" + xml.escape(items.join(",")) + "&quot;</formula1></dataValidation>")
+    },
+    Between(lo, hi) => {
+      if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return Err(area + ": invalid numeric bounds")
+      }
+      Ok(start + "type='decimal' operator='between'><formula1>" + lo.to_string() + "</formula1><formula2>" + hi.to_string() + "</formula2></dataValidation>")
+    },
+  }
+}
+
+fn grid_xml(g: Grid, nstyles: Int) -> Result[String, String] {
+  let mut out = "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'>"
+  if g.freeze_rows < 0 || g.freeze_cols < 0 || g.freeze_rows >= 1048576 || g.freeze_cols >= 16384 {
+    return Err("invalid freeze")
+  }
+  if g.freeze_rows + g.freeze_cols > 0 {
+    let active = if g.freeze_rows == 0 { "topRight" } else if g.freeze_cols == 0 { "bottomLeft" } else { "bottomRight" }
+    out += "<sheetViews><sheetView workbookViewId='0'><pane xSplit='" + g.freeze_cols.to_string() + "' ySplit='" + g.freeze_rows.to_string() + "' topLeftCell='" + address(g.freeze_rows + 1, g.freeze_cols + 1)? + "' activePane='" + active + "' state='frozen'/></sheetView></sheetViews>"
+  }
+  if g.widths.len() > 16384 || g.rows.len() > 1048576 || g.heights.len() > g.rows.len() {
+    return Err("invalid grid dimensions")
+  }
+  if !g.widths.is_empty() {
+    out += "<cols>"
+    for j in 0..<g.widths.len() {
+      let w = g.widths[j]
+      if !w.is_finite() || w <= 0.0 || w > 255.0 {
+        return Err("invalid column width")
+      }
+      let col = (j + 1).to_string()
+      out += "<col min='" + col + "' max='" + col + "' width='" + w.to_string() + "' customWidth='1'/>"
+    }
+    out += "</cols>"
+  }
+  let mut regions: Array[(Int, Int, Int, Int)] = []
+  for refname in g.merges {
+    let b = bounds(refname)?
+    if b.0 == b.2 && b.1 == b.3 {
+      return Err("merge needs multiple cells")
+    }
+    for a in regions {
+      if a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3 {
+        return Err("overlapping merge " + refname)
+      }
+    }
+    regions = regions.push(b)
+  }
+  out += "<sheetData>"
+  let mut lines: Array[String] = [out]
+  for i in 0..<g.rows.len() {
+    let mut row = "<row r='" + (i + 1).to_string() + "'"
+    if i < g.heights.len() {
+      let h = g.heights[i]
+      if !h.is_finite() || h <= 0.0 || h > 409.0 {
+        return Err("invalid row height")
+      }
+      row += " ht='" + h.to_string() + "' customHeight='1'"
+    }
+    row += ">"
+    for j in 0..<g.rows[i].len() {
+      let f = g.rows[i][j]
+      let at = address(i + 1, j + 1)?
+      if f.style < 0 || f.style >= nstyles {
+        return Err(at + ": unknown style")
+      }
+      if f.value != Blank && f.formula != "" {
+        return Err(at + ": choose formula or value")
+      }
+      for b in regions {
+        if i + 1 >= b.0 && i + 1 <= b.2 && j + 1 >= b.1 && j + 1 <= b.3 && (i + 1 != b.0 || j + 1 != b.1) && (f.value != Blank || f.formula != "") {
+          return Err(at + ": merge hides content")
+        }
+      }
+      let cell = if f.formula == "" { cell_xml(at, f.value)? } else { formula_xml(at, f.formula)? }
+      row += cell.replace("<c r=", "<c s='" + f.style.to_string() + "' r=")
+    }
+    lines = lines.push(row + "</row>")
+  }
+  let mut tail = "</sheetData>"
+  if g.filter != "" {
+    let _ = bounds(g.filter)?
+    tail += "<autoFilter ref='" + g.filter + "'/>"
+  }
+  if !regions.is_empty() {
+    tail += "<mergeCells count='" + regions.len().to_string() + "'>"
+    for m in g.merges { tail += "<mergeCell ref='" + m + "'/>" }
+    tail += "</mergeCells>"
+  }
+  for i in 0..<g.scales.len() {
+    let scale = g.scales[i]
+    let _ = bounds(scale.area)?
+    if !ox.rgb(scale.low) || !ox.rgb(scale.high) {
+      return Err("invalid scale color")
+    }
+    tail += "<conditionalFormatting sqref='" + scale.area + "'><cfRule type='colorScale' priority='" + (i + 1).to_string() + "'><colorScale><cfvo type='min'/><cfvo type='max'/><color rgb='FF" + scale.low + "'/><color rgb='FF" + scale.high + "'/></colorScale></cfRule></conditionalFormatting>"
+  }
+  if !g.validations.is_empty() {
+    tail += "<dataValidations count='" + g.validations.len().to_string() + "'>"
+    for v in g.validations { tail += validation_xml(v.0, v.1)? }
+    tail += "</dataValidations>"
+  }
+  Ok(lines.push(tail + "</worksheet>").join(""))
+}
+
+// Style index zero is always the workbook default.
+pub fn build(grids: Array[Grid], styles: Array[Style]) -> Result[ox.Package, String] {
+  if grids.is_empty() {
+    return Err("no sheets")
+  }
+  let all = [Style { .. }].concat(styles)
+  let main = "xl/workbook.xml"
+  let mut wb = "<workbook xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:r='" + ox.office() + "'><bookViews><workbookView/></bookViews><sheets>"
+  let mut links = ox.rel("rIdStyles", "styles", "styles.xml")
+  let mut entries = [ox.part("xl/styles.xml", styles_xml(all)?)?]
+  let mut types = [(main, "spreadsheetml.sheet.main"), ("xl/styles.xml", "spreadsheetml.styles")]
+  let mut names: Array[String] = []
+  for i in 0..<grids.len() {
+    let g = grids[i]
+    check_name(g.name)?
+    if names.contains(g.name.to_lower()) {
+      return Err("duplicate sheet: " + g.name)
+    }
+    names = names.push(g.name.to_lower())
+    let num = (i + 1).to_string()
+    let file = "worksheets/sheet" + num + ".xml"
+    wb += "<sheet name='" + xml.escape(g.name) + "' sheetId='" + num + "' r:id='rId" + num + "'/>"
+    links += ox.rel("rId" + num, "worksheet", file)
+    entries = entries.push(ox.part("xl/" + file, grid_xml(g, all.len())?)?)
+    types = types.push(("xl/" + file, "spreadsheetml.worksheet"))
+  }
+  entries = entries.push(ox.part(main, wb + "</sheets><calcPr fullCalcOnLoad='1'/></workbook>")?).push(ox.rels("xl/_rels/workbook.xml.rels", links)?)
+  ox.create(main, entries, types)
+}
+
+// Insert in document order. Drop optional dimension/spans hints that became stale.
+fn insert_cell(sheet: xml.Element, y: Int, x: Int, cell: xml.Element) -> Result[xml.Element, String] {
+  let data = sheet.first_child("sheetData").ok_or("missing sheetData")?
+  let mut rows: Array[xml.Node] = []
+  let mut inserted = false
+  let fresh = xml.El(xml.Element { name: "row", attrs: [("r", y.to_string())], children: [xml.El(cell)] })
+  for item in data.children {
+    match item {
+      xml.El(row) => {
+        if row.name != "row" {
+          return Err("unexpected sheetData element")
+        }
+        let n = row.attr("r").unwrap_or("").to_int().ok_or("missing row index")?
+        if !inserted && n > y {
+          rows = rows.push(fresh)
+          inserted = true
+        }
+        if n == y {
+          if inserted {
+            return Err("out of order rows")
+          }
+          let mut cells: Array[xml.Node] = []
+          for node in row.children {
+            match node {
+              xml.El(e) => {
+                let j = if e.name == "c" { position(e.attr("r").ok_or("missing address")?)?.1 } else { 16385 }
+                if !inserted && j > x {
+                  cells = cells.push(xml.El(cell))
+                  inserted = true
+                }
+              },
+              _ => (),
+            }
+            cells = cells.push(node)
+          }
+          if !inserted { cells = cells.push(xml.El(cell)) }
+          inserted = true
+          rows = rows.push(xml.El(xml.Element { name: "row", attrs: attrs(row, ["spans"]), children: cells }))
+          continue
+        }
+      },
+      _ => (),
+    }
+    rows = rows.push(item)
+  }
+  if !inserted { rows = rows.push(fresh) }
+  let mut children: Array[xml.Node] = []
+  for node in sheet.children {
+    match node {
+      xml.El(e) => {
+        if e.name == "dimension" { continue }
+        if e.name == "sheetData" {
+          children = children.push(xml.El(xml.Element { name: e.name, attrs: e.attrs, children: rows }))
+          continue
+        }
+      },
+      _ => (),
+    }
+    children = children.push(node)
+  }
+  Ok(xml.Element { name: sheet.name, attrs: sheet.attrs, children })
+}
+
+pub enum Edit { InsertRow, DeleteRow, InsertColumn, DeleteColumn }
+
+fn shifted(at: String, by_row: Bool, index: Int, delta: Int) -> Result[String, String] {
+  let (y, x) = position(at.replace("$", ""))?
+  let n = if by_row { y } else { x }
+  if n < index {
+    return Ok(at)
+  }
+  if n == index && delta < 0 {
+    return Err("deleted reference " + at)
+  }
+  let row = if by_row { y + delta } else { y }
+  let col = if by_row { x } else { x + delta }
+  let refname = address(row, col)?
+  let letters = refname.substring(0, refname.len() - row.to_string().len()).unwrap()
+  let abscol = if at.starts_with("$") { "$" } else { "" }
+  let absrow = if at.ends_with("$" + y.to_string()) { "$" } else { "" }
+  Ok(abscol + letters + absrow + row.to_string())
+}
+
+// Only rewrite local A1 references, rejecting ambiguous formulas.
+fn adjust(s: String, by_row: Bool, index: Int, delta: Int) -> Result[String, String] {
+  if s.is_empty() {
+    return Ok(s)
+  }
+  if s.contains("!") || s.contains("[") || s.contains("\"") || s.contains("'") || s.contains(";") || regex.is_match("[a-z]", s)? {
+    return Err("unsupported reference syntax: " + s)
+  }
+  let mut out = ""
+  let mut start = 0
+  let range = "\\$?[A-Z]{1,3}\\s*:\\s*\\$?[A-Z]{1,3}|\\$?[1-9][0-9]*\\s*:\\s*\\$?[1-9][0-9]*"
+  let token = "\\$?[A-Z]{1,3}\\$?[1-9][0-9]*|[0-9]+(?:\\.[0-9]*)?E[+-]?[0-9]+"
+  for m in regex.find_all_spans(range + "|" + token, s)? {
+    let before = s.substring(start, m.start).unwrap()
+    let after = s.substring(m.end, s.len()).unwrap()
+    if regex.is_match("[A-Z0-9_.]$", before)? || regex.is_match("^[A-Z0-9_.]", after)? {
+      return Err("ambiguous formula token " + m.text)
+    }
+    out += before
+    if m.text.contains(":") {
+      let mut refs: Array[String] = []
+      for piece in m.text.split(":") {
+        let ref = piece.trim()
+        if regex.is_match("[A-Z]", ref)? {
+          let full = shifted(ref + "1", false, index, if by_row { 0 } else { delta })?
+          refs = refs.push(full.substring(0, full.len() - 1).unwrap())
+        } else {
+          let full = shifted("A" + ref, true, index, if by_row { delta } else { 0 })?
+          refs = refs.push(full.substring(1, full.len()).unwrap())
+        }
+      }
+      out += refs.join(":")
+    } else if after.starts_with("(") || regex.is_match("^[0-9]", m.text)? {
+      out += m.text
+    } else { out += shifted(m.text, by_row, index, delta)? }
+    start = m.end
+  }
+  Ok(out + s.substring(start, s.len()).unwrap())
+}
+
+fn splice[T](xs: Array[T], index: Int, delta: Int, blank: T) -> Array[T] {
+  if index > xs.len() + 1 {
+    return xs
+  }
+  let mut out = xs.slice(0, index - 1).unwrap()
+  if delta > 0 { out = out.push(blank) }
+  let start = if delta > 0 { index - 1 } else { index }
+  if start < xs.len() { out = out.concat(xs.slice(start, xs.len()).unwrap()) }
+  out
+}
+
+pub fn edit_grid(g: Grid, op: Edit, index: Int) -> Result[Grid, String] {
+  let by_row = op == InsertRow || op == DeleteRow
+  let delta = if op == InsertRow || op == InsertColumn { 1 } else { -1 }
+  let mut width = g.widths.len()
+  for row in g.rows { if row.len() > width { width = row.len() } }
+  let bound = if by_row { g.rows.len() } else { width }
+  if index < 1 || index > bound + (if delta > 0 { 1 } else { 0 }) {
+    return Err("invalid row or column index")
+  }
+  let mut rows = if by_row { splice(g.rows, index, delta, []) } else { g.rows }
+  for i in 0..<rows.len() {
+    let mut row = rows[i]
+    if !by_row {
+      while row.len() < width { row = row.push(Field { .. }) }
+      row = splice(row, index, delta, Field { .. })
+    }
+    for j in 0..<row.len() {
+      let f = row[j]
+      if f.formula != "" { row[j] = Field { value: f.value, style: f.style, formula: adjust(f.formula, by_row, index, delta)? } }
+    }
+    rows[i] = row
+  }
+  let mut merges: Array[String] = []
+  for refname in g.merges { merges = merges.push(adjust(refname, by_row, index, delta)?) }
+  let mut validations: Array[(String, Validation)] = []
+  for v in g.validations { validations = validations.push((adjust(v.0, by_row, index, delta)?, v.1)) }
+  let mut scales: Array[ColorScale] = []
+  for s in g.scales { scales = scales.push(ColorScale { area: adjust(s.area, by_row, index, delta)?, low: s.low, high: s.high }) }
+  let heights = if by_row && index <= g.heights.len() { splice(g.heights, index, delta, 15.0) } else { g.heights }
+  let widths = if by_row || index > g.widths.len() { g.widths } else { splice(g.widths, index, delta, 10.0) }
+  let freeze_rows = if by_row && index <= g.freeze_rows { g.freeze_rows + delta } else { g.freeze_rows }
+  let freeze_cols = if !by_row && index <= g.freeze_cols { g.freeze_cols + delta } else { g.freeze_cols }
+  Ok(Grid { name: g.name, rows, widths, heights, merges, validations, scales, filter: adjust(g.filter, by_row, index, delta)?, freeze_rows, freeze_cols })
+}
+
+// Row-wise export never constructs a whole worksheet in memory.
+async fn emit_rows(file: FileWriter, p: ox.Package, count: Int, generate: fn(Int) -> Array[Value]) -> Result[Unit, String] effects { Async, FileSystem } {
+  let z = await zip.zip_writer(file)?
+  let path = "xl/worksheets/sheet1.xml"
+  for e in p.entries {
+    if e.name != path { await zip.zip_add(z, e)? }
+  }
+  let stream = await zip.zip_create(z, zip.zip_header(path))?
+  (await io.write(stream, "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'><sheetData>"))?
+  for i in 1..<(count + 1) {
+    let row = generate(i)
+    let mut parts = ["<row r='" + i.to_string() + "'>"]
+    for j in 0..<row.len() { parts = parts.push(cell_xml(address(i, j + 1)?, row[j])?) }
+    let body = parts.push("</row>").join("")
+    if body.byte_len() > 262144 {
+      return Err("row exceeds 256 KiB")
+    }
+    let e = ox.part(path, body)?
+    (await io.write_bytes(stream, e.data))?
+  }
+  (await io.write(stream, "</sheetData></worksheet>"))?
+  await zip.zip_finish(z)
+}
+
+pub async fn write_rows(path: String, name: String, count: Int, generate: fn(Int) -> Array[Value]) -> Result[Unit, String] effects { Async, FileSystem } {
+  if count < 0 || count > 1048576 {
+    return Err("invalid row count")
+  }
+  let p = workbook(name, [])?
+  if await fs.exists(path)? {
+    return Err("destination exists: " + path)
+  }
+  let file = await io.create_writer(path)?
+  let result = await emit_rows(file, p, count, generate)
+  let closed = await io.close_writer(file)
+  let value = result?
+  closed?
+  Ok(value)
+}
+
+async fn small_part(z: zip.ZipReader, e: zip.ZipEntry) -> Result[zip.Entry, String] effects { Async, FileSystem } {
+  if e.size > 262144 {
+    return Err(e.name + ": metadata exceeds 256 KiB")
+  }
+  let reader = await zip.zip_open(z, e)?
+  let data = await io.read_to_end(reader, 262144)
+  let closed = await io.close_reader(reader)
+  let entry = zip.entry(e.name, data?)?
+  closed?
+  Ok(entry)
+}
+
+// read_until includes its delimiter. Keep reading when '>' is quoted
+// inside an attribute, but do not treat apostrophes in cell text as quotes.
+async fn token(reader: FileReader) -> Result[Option[String], String] effects { Async, FileSystem } {
+  let mut quote = ""
+  let mut chunks: Array[String] = []
+  let mut length = 0
+  loop {
+    let data = await io.read_until(reader, 62, 262144)?
+    if data.is_none() {
+      if chunks.is_empty() {
+        return Ok(None)
+      }
+      return Err("unterminated XML attribute")
+    }
+    let raw = bytes.from_utf8(data.unwrap())?
+    length += raw.byte_len()
+    if length > 262144 {
+      return Err("XML token exceeds 256 KiB")
+    }
+    chunks = chunks.push(raw)
+    let markup = if chunks.len() == 1 {
+      match raw.split_once("<") { Some((_, tail)) => tail, None => "" }
+    } else { raw }
+    if quote != "" || markup.contains("'") || markup.contains("\"") {
+      for c in markup.chars() {
+        if c != '\'' && c != '"' { continue }
+        if quote == "" { quote = c.to_string() }
+        else if quote == c.to_string() { quote = "" }
+      }
+    }
+    if quote == "" {
+      return Ok(Some(chunks.join("")))
+    }
+  }
+}
+
+async fn fold_xml[T](reader: FileReader, shared: Array[String], initial: T, step: fn(T, Int, Map[String, Cell]) -> Result[T, String]) -> Result[T, String] effects { Async, FileSystem } {
+  let mut state = initial
+  let mut previous = 0
+  let mut inside = false
+  let mut complete = false
+  let mut pieces: Array[String] = []
+  let mut length = 0
+  loop {
+    let data = await token(reader)?
+    if data.is_none() { break }
+    let raw = data.unwrap()
+    if raw.contains("<!") {
+      return Err("unsupported declaration, comment or CDATA")
+    }
+    let tag = match raw.split_once("<") {
+      Some((_, tail)) => tail.split_whitespace().get(0).unwrap_or("").replace("/>", "").replace(">", ""),
+      None => ""
+    }
+    let empty = raw.ends_with("/>")
+    if tag == "sheetData" {
+      if complete || inside {
+        return Err("multiple sheetData elements")
+      }
+      inside = !empty
+      complete = empty
+      continue
+    }
+    if !inside { continue }
+    if pieces.is_empty() && tag == "/sheetData" {
+      inside = false
+      complete = true
+      continue
+    }
+    let first = pieces.is_empty()
+    if first && tag != "row" {
+      return Err("expected row with explicit index")
+    }
+    let piece = if first { raw.trim() } else { raw }
+    length += piece.byte_len()
+    if length > 262144 {
+      return Err("row exceeds 256 KiB")
+    }
+    pieces = pieces.push(piece)
+    if tag != "/row" && !(first && empty) { continue }
+    let row = xml.parse(pieces.join(""))?
+    let i = row.attr("r").unwrap_or("").to_int().ok_or("invalid row")?
+    if i <= previous || i > 1048576 {
+      return Err("invalid row order")
+    }
+    let mut cells: Map[String, Cell] = Map.new()
+    for el in row.children_named("c") {
+      let at = el.attr("r").ok_or("missing cell address")?
+      if position(at)?.0 != i || cells.get(at).is_some() {
+        return Err("invalid row cell " + at)
+      }
+      let formula = match el.first_child("f") { Some(f) => Some(f.text_content()), None => None }
+      cells = cells.insert(at, Cell { value: read_value(el, shared, at)?, formula })
+    }
+    state = step(state, i, cells)?
+    previous = i
+    pieces = []
+    length = 0
+  }
+  if !complete || inside {
+    return Err("missing or truncated sheetData")
+  }
+  Ok(state)
+}
+
+async fn scan[T](file: FileReader, name: String, initial: T, step: fn(T, Int, Map[String, Cell]) -> Result[T, String]) -> Result[T, String] effects { Async, FileSystem } {
+  let z = await zip.zip_reader(file, zip.StreamLimits { max_entries: 4096, max_entry_bytes: 268435456, max_total_bytes: 536870912 })?
+  let mut catalog: Array[zip.Entry] = []
+  let mut total = 0
+  for e in z.entries {
+    if e.name.to_lower() == "[content_types].xml" || e.name.to_lower().ends_with(".rels") {
+      total += e.size
+      if total > 8388608 {
+        return Err("metadata exceeds 8 MiB")
+      }
+      catalog = catalog.push(await small_part(z, e)?)
+    } else { catalog = catalog.push(zip.entry(e.name, [])?) }
+  }
+  let manifest = ox.inspect(catalog)?
+  let mut shared: Array[String] = []
+  let mut shared_path = ""
+  for link in manifest.links {
+    if link.source == manifest.main && link.kind == "sharedStrings" {
+      if shared_path != "" {
+        return Err("multiple shared strings relationships")
+      }
+      shared_path = link.target
+    }
+  }
+  let mut path = ""
+  for e in z.entries {
+    if e.name == manifest.main || e.name == shared_path {
+      let part = await small_part(z, e)?
+      let root = xml.parse(bytes.from_utf8(part.data)?)?
+      if e.name == manifest.main { path = path_in(manifest, root, name)? }
+      else {
+        for si in root.children_named("si") { shared = shared.push(rich(si)) }
+      }
+    }
+  }
+  for e in z.entries {
+    if e.name == path {
+      let reader = await zip.zip_open(z, e)?
+      let result = await fold_xml(reader, shared, initial, step)
+      let closed = await io.close_reader(reader)
+      let value = result?
+      closed?
+      return Ok(value)
+    }
+  }
+  Err("unknown sheet " + name)
+}
+
+pub async fn fold_rows[T](path: String, name: String, initial: T, step: fn(T, Int, Map[String, Cell]) -> Result[T, String]) -> Result[T, String] effects { Async, FileSystem } {
+  let file = await io.open_reader(path)?
+  let result = await scan(file, name, initial, step)
+  let closed = await io.close_reader(file)
+  let value = result?
+  closed?
+  Ok(value)
+}

@@ -1,0 +1,20 @@
+module editor
+import std.process
+import std.fs
+import std.serde
+
+// The host grant must name the exact Python, helper, source and destination.
+// Only the operation list is supplied over stdin.
+pub async fn edit(python: String, helper: String, source: String, target: String, operations: String) -> Result[String, String] effects { Async, Process } {
+  let _ = serde.parse_json(operations)?
+  let result = await process.spawn(python, ["-I", helper, source, target], operations, [], "")?
+  if result.code != 0 {
+    return Err("office: " + result.stderr)
+  }
+  Ok(result.stdout)
+}
+
+pub async fn write_plan(path: String, operations: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  let _ = serde.parse_json(operations)?
+  await fs.write_text(path, operations)
+}

@@ -1,0 +1,5 @@
+import jimu.editor
+
+async fn main() -> Result[Unit, String] effects { Async, FileSystem } {
+  await editor.write_plan("plan.json", "[{\"op\":\"add\",\"name\":\"Results\"}]")
+}

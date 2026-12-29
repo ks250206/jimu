@@ -49,7 +49,12 @@ pub fn create(main: String, entries: Array[zip.Entry], types: Array[(String, Str
   inspect(entries.push(root).push(part("[Content_Types].xml", body + "</Types>")?))
 }
 
+// A larger part can stay in a package as long as nothing has to read it.
 fn parse(e: zip.Entry) -> Result[xml.Element, String] {
+  if e.data.len() > 262144 {
+    let hint = if e.name.to_lower().contains("/worksheets/") { ", use fold_rows for large worksheets" } else { "" }
+    return Err(e.name + ": XML exceeds 256 KiB" + hint)
+  }
   match xml.parse(bytes.from_utf8(e.data)?) {
     Ok(el) => Ok(el),
     Err(msg) => Err("parse " + e.name + ": " + msg),
@@ -161,9 +166,6 @@ pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
     if ext == "rels" && t != "application/vnd.openxmlformats-package.relationships+xml" {
       return Err("invalid relationships type: " + e.name)
     }
-    if e.data.len() > 262144 && t.starts_with("application/vnd.openxmlformats-officedocument.") && t.ends_with("+xml") {
-      return Err(e.name + ": Office XML exceeds 256 KiB, use fold_rows for large worksheets")
-    }
     types = types.insert(e.name, t)
   }
   let mut links: Array[Link] = []
@@ -210,6 +212,42 @@ pub fn inspect(entries: Array[zip.Entry]) -> Result[Package, String] {
     return Err("missing officeDocument")
   }
   Ok(Package { entries, types, links, main, indices })
+}
+
+// Excel rebuilds the calculation chain when it recalculates, and a chain that
+// names a cell without a formula makes it repair the file. Drop the part with
+// its relationship and content type before changing cells.
+pub(pkg) fn without_calc_chain(p: Package) -> Result[Array[zip.Entry], String] {
+  let chains = p.links.iter().filter(fn(l: Link) { l.kind == "calcChain" }).collect()
+  if chains.is_empty() {
+    return Ok(p.entries)
+  }
+  let names = chains.iter().map(fn(l: Link) { l.target.to_lower() }).collect()
+  let owners = chains.iter().map(fn(l: Link) { l.source.to_lower() }).collect()
+  let mut entries: Array[zip.Entry] = []
+  for e in p.entries {
+    let name = e.name.to_lower()
+    if names.contains(name) { continue }
+    let types = name == "[content_types].xml"
+    if !types && !(name.ends_with(".rels") && owners.contains(source_of(name)?)) {
+      entries = entries.push(e)
+      continue
+    }
+    if loses_markup(bytes.from_utf8(e.data)?) {
+      return Err(e.name + ": cannot preserve comment or processing instruction")
+    }
+    let root = parse(e)?
+    let mut children: Array[xml.Node] = []
+    for node in root.children {
+      if let xml.El(el) = node {
+        if types && el.name == "Override" && names.contains(resolve("", el.attr("PartName").unwrap_or(""))?.to_lower()) { continue }
+        if !types && el.attr("Type").unwrap_or("").ends_with("/calcChain") { continue }
+      }
+      children = children.push(node)
+    }
+    entries = entries.push(part(e.name, xml.Element { name: root.name, attrs: root.attrs, children }.to_string())?)
+  }
+  Ok(entries)
 }
 
 pub fn target(p: Package, source: String, id: String, kind: String) -> Result[String, String] {
@@ -445,11 +483,8 @@ pub fn render(p: Package, values: Array[(String, String)]) -> Result[Package, St
     }
   }
   if spreadsheet {
-    for link in p.links { if link.kind == "calcChain" {
-      return Err("cannot safely preserve calculation chain")
-    }
-    }
-    let idx = p.indices.get(p.main.to_lower()).ok_or("missing workbook")?
+    entries = without_calc_chain(Package { entries, ..p })?
+    let idx = entries.iter().position(fn(e: zip.Entry) { e.name == p.main }).ok_or("missing workbook")?
     if loses_markup(bytes.from_utf8(entries[idx].data)?) {
       return Err("cannot preserve workbook markup")
     }

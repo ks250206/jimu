@@ -57,7 +57,11 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
     assert await x.fold_rows("spaces.xlsx", "集計", 0, read)? == 1
     assert (await x.fold_rows("duplicate.xlsx", "集計", 0, read)).is_err()
     assert (await x.fold_rows("oversize.xlsx", "集計", 0, read)).is_err()
-    assert (await ox.open("oversize.xlsx")).is_err()
+    assert x.sheet(await ox.open("oversize.xlsx")?, "集計").is_err()
+    let chained = await ox.open("chain.xlsx")?
+    (await ox.save(x.set_cell(chained, "集計", "A1", x.Number(5.0))?, "unchained.xlsx"))?
+    let letter = await ox.open("letter.docx")?
+    (await ox.save(ox.render(letter, [("name", "試料 A")])?, "filled.docx"))?
     let jpeg = await fs.read_bytes("photo.jpg")?
     let pic = w.append_block(w.document(), w.Picture(jpeg, 360000, 180000))
     (await ox.save(w.build(pic)?, "photo.docx"))?

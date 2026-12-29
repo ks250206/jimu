@@ -2,6 +2,8 @@ import jimu.ooxml as ox
 import jimu.masu as x
 import jimu.emaku as p
 import jimu.shorui as w
+import std.archive as zip
+import std.bytes
 
 @test fn spreadsheet_edits() {
   let g = x.Grid { name: "結果", rows: [[x.Field { value: x.Text("{{name}}"), .. }], [x.Field { value: x.Number(2.0), .. }], [x.Field { formula: "=SUM(A2:$B$2)", .. }]], .. }
@@ -114,4 +116,55 @@ fn with_part(p: ox.Package, path: String, value: String) -> ox.Package {
   let slide = p.add_shape(p.slide(), p.mm(2, 2, 50, 0), "line", "000000")
   let deck = p.build(p.add_slide(p.presentation(), p.add_text(slide, p.mm(1, 1, 20, 20), "a\r\nb"))).unwrap()
   assert p.slide_text(deck).unwrap() == [["a", "b"]]
+}
+
+@test fn large_parts() {
+  // python-docx and LibreOffice write style sheets above the XML limit.
+  let mut big = "a"
+  for i in 0..<18 { big += big }
+  let source = w.build(w.append_text(w.document(), "測定 {{name}}")).unwrap()
+  let styles = "word/styles.xml"
+  let mut entries = source.entries
+  for i in 0..<entries.len() {
+    if entries[i].name == styles { entries[i] = zip.entry(styles, bytes.utf8("<w:styles>" + big + "</w:styles>").unwrap()).unwrap() }
+  }
+  let doc = ox.inspect(entries).unwrap()
+  let result = ox.render(doc, [("name", "A")]).unwrap()
+  assert w.paragraphs(result).unwrap() == ["測定 A"]
+  assert ox.get(result, styles).unwrap().data == ox.get(doc, styles).unwrap().data
+  assert ox.element(doc, styles).unwrap_err().contains("256 KiB")
+  let book = x.workbook("表", [[x.Number(1.0)]]).unwrap()
+  let path = "xl/worksheets/sheet1.xml"
+  let mut parts = book.entries
+  for i in 0..<parts.len() {
+    if parts[i].name == path { parts[i] = zip.entry(path, bytes.utf8("<worksheet><sheetData/>" + big + "</worksheet>").unwrap()).unwrap() }
+  }
+  let large = ox.inspect(parts).unwrap()
+  assert x.sheet_names(large).unwrap() == ["表"]
+  assert x.sheet(large, "表").unwrap_err().contains("fold_rows")
+  assert x.put_cell(large, "表", "A1", x.Blank).unwrap_err().contains("fold_rows")
+}
+
+@test fn calculation_chain() {
+  let base = x.build([x.Grid { name: "表", rows: [[x.Field { value: x.Text("{{name}}"), .. }, x.Field { value: x.Number(1.0), .. }, x.Field { formula: "B1*2", .. }]], .. }], []).unwrap()
+  let chain = "xl/calcChain.xml"
+  let kind = "<Override PartName='/" + chain + "' ContentType='" + ox.mime("spreadsheetml.calcChain") + "'/>"
+  let mut entries = base.entries.push(ox.part(chain, "<calcChain><c r='C1' i='1'/></calcChain>").unwrap())
+  for i in 0..<entries.len() {
+    let body = bytes.from_utf8(entries[i].data).unwrap()
+    if entries[i].name == "[Content_Types].xml" { entries[i] = ox.part(entries[i].name, body.replace("</Types>", kind + "</Types>")).unwrap() }
+    if entries[i].name == "xl/_rels/workbook.xml.rels" { entries[i] = ox.part(entries[i].name, body.replace("</Relationships>", ox.rel("rChain", "calcChain", "calcChain.xml") + "</Relationships>")).unwrap() }
+  }
+  let book = ox.inspect(entries).unwrap()
+  assert ox.target(book, book.main, "rChain", "calcChain") == Ok(chain)
+  let changed = [x.set_cell(book, "表", "B1", x.Number(3.0)), x.set_cell(book, "表", "C1", x.Number(9.0)), x.put_formula(book, "表", "D1", "B1+1"), ox.render(book, [("name", "A")])]
+  for result in changed {
+    let edited = result.unwrap()
+    assert ox.get(edited, chain).is_err()
+    assert edited.links.iter().all(fn(l: ox.Link) { l.kind != "calcChain" })
+    assert edited.links.len() == base.links.len() && edited.entries.len() == base.entries.len()
+    assert !ox.element(edited, "[Content_Types].xml").unwrap().to_string().contains("calcChain")
+    assert ox.element(edited, edited.main).unwrap().first_child("calcPr").unwrap().attr("fullCalcOnLoad") == Some("1")
+  }
+  assert ox.render(book, []).is_err()
 }

@@ -55,7 +55,41 @@ def fixture():
                 dest.writestr(name, data)
 
 
+    # The default template of python-docx has style sheets above 256 KiB.
+    letter = docx.Document()
+    letter.add_heading("{{name}}", 1)
+    letter.add_table(1, 1).cell(0, 0).text = "{{name}}"
+    letter.save("letter.docx")
+
+    # Excel adds a calculation chain when it saves a workbook with formulas.
+    book = openpyxl.Workbook()
+    book.active.title = "集計"
+    book.active.append([2, "=A1*2"])
+    book.save("plain.xlsx")
+    kind = "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain"
+    with ZipFile("plain.xlsx") as source, ZipFile("chain.xlsx", "w") as dest:
+        for name in source.namelist():
+            data = source.read(name).decode()
+            if name == "[Content_Types].xml":
+                data = data.replace("</Types>", f'<Override PartName="/xl/calcChain.xml" ContentType="{kind}"/></Types>')
+            if name == "xl/_rels/workbook.xml.rels":
+                data = data.replace("</Relationships>", f'<Relationship Id="rChain" Type="{rel}" Target="calcChain.xml"/></Relationships>')
+            dest.writestr(name, data)
+        main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        dest.writestr("xl/calcChain.xml", f'<calcChain xmlns="{main}"><c r="B1" i="1"/></calcChain>')
+
+
 def verify():
+    letter = docx.Document("filled.docx")
+    assert letter.paragraphs[0].text == letter.tables[0].cell(0, 0).text == "試料 A"
+    assert letter.paragraphs[0].style.name == "Heading 1"
+    with ZipFile("letter.docx") as before, ZipFile("filled.docx") as after:
+        assert before.read("word/styles.xml") == after.read("word/styles.xml")
+    with ZipFile("unchained.xlsx") as archive:
+        assert not any(b"calcChain" in name.encode() + archive.read(name) for name in archive.namelist())
+    sheet = openpyxl.load_workbook("unchained.xlsx").active
+    assert [cell.value for cell in sheet[1]] == [5, "=A1*2"]
     photo = Path("photo.jpg").read_bytes()
     assert pptx.Presentation("photo.pptx").slides[0].shapes[0].image.blob == photo
     with ZipFile("photo.docx") as archive:

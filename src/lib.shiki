@@ -1,2 +1,13 @@
 // Import jimu.masu, jimu.emaku, jimu.shorui or jimu.ooxml independently.
 pub fn version() -> String { "0.2.0" }
+
+// Optional structured error boundary. Keep the original Result signatures
+// so that callers can continue to propagate errors with ?.
+pub struct Failure { pub library: String, pub operation: String, pub detail: String }
+
+pub fn context[T](operation: String, result: Result[T, String]) -> Result[T, Failure] {
+  match result {
+    Ok(value) => Ok(value),
+    Err(detail) => Err(Failure { library: "jimu", operation, detail }),
+  }
+}

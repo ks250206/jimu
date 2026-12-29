@@ -48,3 +48,43 @@ jobs:
           rows = list(openpyxl.load_workbook("large.xlsx", read_only=True).active.values)
           assert rows == [(i, "日本語" * 1024) for i in range(1, 257)]
           PYTHON
+      - name: Edit and reload all three Office formats
+        run: |
+          python tests/editor.py
+          python tests/bridge.py
+      - name: Check compatibility and performance
+        run: |
+          python tools/quality.py
+          (cd examples/performance && shiki run --target native)
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            sha256: c873b83cdb965c54e57138250ffdee7b1c32525d9f7e263206913d7929028aaa
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            sha256: 34366ec399a2518279223cf73199f2aab8996095ba003a9432f4886afcca82b6
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install pinned Shiki
+        run: |
+          name=shiki-0.14.0-${{ matrix.target }}
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 3 -o "$name.zip" \
+            "https://github.com/ks250206/shiki-lang/releases/download/v0.14.0/$name.zip"
+          echo "${{ matrix.sha256 }}  $name.zip" | shasum -a 256 -c -
+          unzip -q "$name.zip" -d shiki
+          "shiki/$name/shiki" --version --verbose | grep 'stage2-embedded: true'
+          echo "$RUNNER_TEMP/shiki/$name" >> "$GITHUB_PATH"
+      - name: Exercise the portable library
+        run: shiki test

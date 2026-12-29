@@ -957,3 +957,137 @@ pub async fn fold_rows[T](path: String, name: String, initial: T, step: fn(T, In
   closed?
   Ok(value)
 }
+
+// Preserve the numeric value of percentages and the fraction of a day in
+// times, so callers can choose their own display precision.
+pub enum Typed { Scalar(Value), DateTime(String, F64), ClockValue(F64), Percent(F64) }
+pub struct Records { pub columns: Array[String], pub rows: Array[Map[String, Typed]] }
+
+fn formats(p: ox.Package) -> Result[Array[String], String] {
+  let mut result: Array[String] = []
+  for link in p.links {
+    if link.source == p.main && link.kind == "styles" {
+      let root = ox.element(p, link.target)?
+      let mut custom: Map[String, String] = Map.new()
+      if let Some(list) = root.first_child("numFmts") {
+        for el in list.children_named("numFmt") {
+          custom = custom.insert(el.attr("numFmtId").ok_or("missing number format id")?, el.attr("formatCode").unwrap_or(""))
+        }
+      }
+      if let Some(list) = root.first_child("cellXfs") {
+        for xf in list.children_named("xf") {
+          let id = xf.attr("numFmtId").unwrap_or("0")
+          let fallback = match id {
+            "9" | "10" => "%",
+            "14" | "15" | "16" | "17" | "22" => "yyyy-mm-dd",
+            "18" | "19" | "20" | "21" | "45" | "47" => "hh:mm",
+            _ => "",
+          }
+          result = result.push(custom.get(id).unwrap_or(fallback))
+        }
+      }
+    }
+  }
+  Ok(result)
+}
+
+fn typed(value: Value, format: String, epoch1904: Bool) -> Result[Typed, String] {
+  let n = match value { Number(x) => x, _ => return Ok(Scalar(value)) }
+  let code = format.split(";")[0].to_lower()
+  if code.contains("\"") || code.contains("\\") || code.contains("[") {
+    return Ok(Scalar(value))
+  }
+  if code.contains("%") {
+    return Ok(Percent(n))
+  }
+  if code.contains("y") || code.contains("d") {
+    if n < 0.0 || n >= 2958466.0 {
+      return Err("invalid Excel date")
+    }
+    let serial = n.floor().to_int().unwrap()
+    if !epoch1904 && serial == 60 {
+      return Err("fictitious Excel date 1900-02-29")
+    }
+    let base = if epoch1904 { "1904-01-01" } else if serial > 60 { "1899-12-30" } else { "1899-12-31" }
+    return Ok(DateTime(time.add_days(time.date(base)?, serial)?.iso, n - serial.to_f64()))
+  }
+  if code.contains("h") || code.contains("ss") {
+    return Ok(ClockValue(n))
+  }
+  Ok(Scalar(value))
+}
+
+fn headers(names: Array[String]) -> Result[Unit, String] {
+  if names.is_empty() {
+    return Err("missing header")
+  }
+  let mut seen: Set[String] = Set.new()
+  for name in names {
+    if name.trim().is_empty() || seen.contains(name) {
+      return Err("blank or duplicate header: " + name)
+    }
+    seen = seen.insert(name)
+  }
+  Ok(())
+}
+
+pub fn read_records(p: ox.Package, name: String, start: String, end: String) -> Result[Records, String] {
+  let s = sheet(p, name)?
+  let raw = read_range(s, start, end)?
+  let (y, x) = position(start)?
+  let mut columns: Array[String] = []
+  for c in raw[0] {
+    match c.value { Text(t) => { columns = columns.push(t) }, _ => return Err("expected text column name") }
+  }
+  headers(columns)?
+  let epoch = match ox.element(p, p.main)?.first_child("workbookPr") { Some(pr) => pr.attr("date1904").unwrap_or("0"), None => "0" }
+  let styles = formats(p)?
+  let mut ids: Map[String, Int] = Map.new()
+  let data = ox.element(p, s.path)?.first_child("sheetData").ok_or("missing sheetData")?
+  for r in data.children_named("row") {
+    for c in r.children_named("c") {
+      if let Some(id) = c.attr("s") { ids = ids.insert(c.attr("r").ok_or("cell address")?, id.to_int().ok_or("invalid style index")?) }
+    }
+  }
+  let mut rows: Array[Map[String, Typed]] = []
+  for i in 1..<raw.len() {
+    let mut row: Map[String, Typed] = Map.new()
+    for j in 0..<columns.len() {
+      let at = address(y + i, x + j)?
+      let id = ids.get(at).unwrap_or(0)
+      let code = if id == 0 && styles.is_empty() { "" } else { styles.get(id).ok_or(at + ": missing style")? }
+      row = row.insert(columns[j], typed(raw[i][j].value, code, epoch == "true" || epoch == "1")?)
+    }
+    rows = rows.push(row)
+  }
+  Ok(Records { columns, rows })
+}
+
+pub fn write_records(name: String, records: Records) -> Result[ox.Package, String] {
+  headers(records.columns)?
+  let mut rows = [records.columns.iter().map(fn(s: String) { Field { value: Text(s), .. } }).collect()]
+  for record in records.rows {
+    if record.len() != records.columns.len() {
+      return Err("record width mismatch")
+    }
+    let mut fields: Array[Field] = []
+    for column in records.columns {
+      let v = record.get(column).ok_or("missing column: " + column)?
+      let field = match v {
+        Scalar(x) => Field { value: x, .. },
+        DateTime(d, f) => {
+          if !(f >= 0.0 && f < 1.0) {
+            return Err("invalid time fraction")
+          }
+          let n = match date_value(d)? { Number(x) => x, _ => return Err("invalid date") }
+          Field { value: Number(n + f), style: 1, .. }
+        },
+        ClockValue(x) => Field { value: Number(x), style: 2, .. },
+        Percent(x) => Field { value: Number(x), style: 3, .. },
+      }
+      fields = fields.push(field)
+    }
+    rows = rows.push(fields)
+  }
+  build([Grid { name, rows, .. }], [Style { format: "yyyy-mm-dd hh:mm:ss", .. }, Style { format: "hh:mm:ss", .. }, Style { format: "0.00%", .. }])
+}

@@ -1,0 +1,14 @@
+import jimu.masu as x
+
+@bench
+fn benchmark() { records() }
+
+fn records() {
+  let empty: Map[String, x.Typed] = Map.new()
+  let row = empty.insert("name", x.Scalar(x.Text("Sample"))).insert("rate", x.Percent(0.5))
+  let book = x.write_records("Sheet", x.Records { columns: ["name", "rate"], rows: Array.filled(100, row) }).unwrap()
+  let table = x.read_records(book, "Sheet", "A1", "B101").unwrap()
+  assert table.rows[99].get("rate") == Some(x.Percent(0.5))
+}
+
+fn main() { records() }

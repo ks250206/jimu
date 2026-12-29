@@ -1,0 +1,13 @@
+import jimu.editor
+import std.cli
+
+async fn main() -> Result[Unit, String] effects { Async, Process, Console } {
+  let args = await cli.args()?
+  let python = args.get(0).ok_or("expected Python executable")?
+  let helper = args.get(1).ok_or("expected office.py path")?
+  let source = args.get(2).ok_or("expected source")?
+  let target = args.get(3).ok_or("expected destination")?
+  let result = await editor.edit(python, helper, source, target, "[{\"op\":\"add\",\"name\":\"Results\"}]")?
+  println(result)
+  Ok(())
+}

@@ -278,7 +278,7 @@ fn edit(p: ox.Package, name: String, refname: String, body: String, create: Bool
   let path = path_of(p, name)?
   let (row, col) = position(refname)?
   let replacement = xml.parse(body)?
-  let mut entries = ox.without_calc_chain(p)?
+  let mut entries = ox.without_results(p)?
   for i in 0..<entries.len() {
     let part = entries[i].name
     if part != path && part != p.main { continue }
@@ -286,7 +286,7 @@ fn edit(p: ox.Package, name: String, refname: String, body: String, create: Bool
     if ox.loses_markup(raw) {
       return Err(part + ": cannot preserve comment or processing instruction")
     }
-    let el = ox.element(p, part)?
+    let el = ox.parse(entries[i])?
     if part == path {
       if let Some(merges) = el.first_child("mergeCells") {
         for m in merges.children_named("mergeCell") {

@@ -104,6 +104,8 @@ def verify():
     book = openpyxl.load_workbook("updated.xlsx")
     sheet = book["集計"]
     assert sheet["C2"].value == "=B2+B3" and book.calculation.fullCalcOnLoad
+    saved = openpyxl.load_workbook("updated.xlsx", data_only=True)["集計"]
+    assert saved["C2"].value is None and saved["B2"].value == 2.5
     assert sheet["B2"].number_format == "0.00"
     assert [[str(c.value) for c in row] for row in sheet["A1:B3"]] == expected
     report = docx.Document("report.docx")

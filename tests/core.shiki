@@ -71,7 +71,7 @@ import std.archive as zip
   assert x.set_cell(source, "Sheet", "C1", x.Blank).is_err()
   let edited = x.set_cell(source, "Sheet", "A1", x.Number(3.0)).unwrap()
   let formula = x.sheet(edited, "Sheet").unwrap().cells.get("B1").unwrap()
-  assert formula.formula == Some("A1+1") && formula.value == x.Number(2.0)
+  assert formula.formula == Some("A1+1") && formula.value == x.Blank
   let cells = ox.element(edited, path).unwrap().first_child("sheetData").unwrap().first_child("row").unwrap().children_named("c")
   assert cells[0].attr("s") == Some("2")
   assert cells[2].first_child("extLst").is_some()

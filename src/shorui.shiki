@@ -5,12 +5,23 @@ import std.xml
 import std.archive as zip
 
 pub struct Run { pub text: String, pub bold: Bool = false, pub italic: Bool = false }
-pub struct Paragraph { pub runs: Array[Run], pub level: Int = 0 }
+// align is left, center, right or justify. before and after are twips, line
+// is a percentage of single spacing. The defaults leave the style in charge.
+pub struct Paragraph {
+  pub runs: Array[Run], pub level: Int = 0,
+  pub align: String = "", pub before: Int = 0, pub after: Int = 0, pub line: Int = 0,
+}
+// Zero based position of the top left cell, and the size of the merged area.
+pub struct Merge { pub row: Int, pub col: Int, pub rows: Int = 1, pub cols: Int = 1 }
+// widths are twips per column, aligns one alignment per column.
+pub struct TableLayout {
+  pub widths: Array[Int] = [], pub aligns: Array[String] = [], pub merges: Array[Merge] = [], pub header: Bool = true,
+}
 pub struct Page {
   pub width: Int = 11906, pub height: Int = 16838, pub margin: Int = 1440,
   pub header: String = "", pub footer: String = "", pub page_numbers: Bool = false,
 }
-pub enum Block { BreakPage, Hyperlink(String, String), Picture(Array[Int], Int, Int), Items(Array[String], Bool), Para(Paragraph), Table(Array[Array[String]]) }
+pub enum Block { BreakPage, Hyperlink(String, String), Picture(Array[Int], Int, Int), Items(Array[String], Bool), Para(Paragraph), Table(Array[Array[String]]), LaidOut(Array[Array[String]], TableLayout) }
 pub struct Document { pub blocks: Array[Block] = [] }
 
 pub fn document() -> Document { Document { .. } }
@@ -18,7 +29,7 @@ pub fn document() -> Document { Document { .. } }
 pub fn append(d: Document, p: Paragraph) -> Document { Document { blocks: d.blocks.push(Para(p)) } }
 
 pub fn append_heading(d: Document, s: String, level: Int) -> Document {
-  append(d, Paragraph { runs: [Run { text: s, .. }], level })
+  append(d, Paragraph { runs: [Run { text: s, .. }], level, .. })
 }
 
 pub fn append_text(d: Document, s: String) -> Document {
@@ -27,6 +38,10 @@ pub fn append_text(d: Document, s: String) -> Document {
 
 pub fn append_table(d: Document, rows: Array[Array[String]]) -> Document {
   Document { blocks: d.blocks.push(Table(rows)) }
+}
+
+pub fn append_layout(d: Document, rows: Array[Array[String]], layout: TableLayout) -> Document {
+  Document { blocks: d.blocks.push(LaidOut(rows, layout)) }
 }
 
 fn text_xml(value: String) -> String {
@@ -43,10 +58,24 @@ fn paragraph(p: Paragraph) -> Result[String, String] {
   if p.level < 0 || p.level > 9 {
     return Err("heading level outside 1..9")
   }
-  let mut body = "<w:p>"
-  if p.level > 0 {
-    body += "<w:pPr><w:pStyle w:val='Heading" + p.level.to_string() + "'/><w:keepNext/><w:outlineLvl w:val='" + (p.level - 1).to_string() + "'/></w:pPr>"
+  if p.before < 0 || p.before > 31680 || p.after < 0 || p.after > 31680 || p.line < 0 || p.line > 1000 {
+    return Err("invalid paragraph spacing")
   }
+  if !["", "left", "center", "right", "justify"].contains(p.align) {
+    return Err("invalid alignment: " + p.align)
+  }
+  let mut style = ""
+  if p.level > 0 { style += "<w:pStyle w:val='Heading" + p.level.to_string() + "'/><w:keepNext/>" }
+  if p.before + p.after + p.line > 0 {
+    style += "<w:spacing"
+    if p.before > 0 { style += " w:before='" + p.before.to_string() + "'" }
+    if p.after > 0 { style += " w:after='" + p.after.to_string() + "'" }
+    if p.line > 0 { style += " w:line='" + (p.line * 240 / 100).to_string() + "' w:lineRule='auto'" }
+    style += "/>"
+  }
+  if p.align != "" { style += "<w:jc w:val='" + (if p.align == "justify" { "both" } else { p.align }) + "'/>" }
+  if p.level > 0 { style += "<w:outlineLvl w:val='" + (p.level - 1).to_string() + "'/>" }
+  let mut body = "<w:p>" + (if style == "" { "" } else { "<w:pPr>" + style + "</w:pPr>" })
   for run in p.runs {
     body += "<w:r><w:rPr>"
     if run.bold { body += "<w:b/>" }
@@ -58,30 +87,78 @@ fn paragraph(p: Paragraph) -> Result[String, String] {
   Ok(body + "</w:p>")
 }
 
-fn table(rows: Array[Array[String]], available: Int) -> Result[String, String] {
+fn table(rows: Array[Array[String]], layout: TableLayout, available: Int) -> Result[String, String] {
   if rows.is_empty() || rows[0].is_empty() {
     return Err("empty table")
   }
-  if rows[0].len() > available {
+  let n = rows[0].len()
+  if n > available {
     return Err("table too wide")
   }
-  let width = (available / rows[0].len()).to_string()
-  let mut body = "<w:tbl><w:tblPr><w:tblW w:w='" + available.to_string() + "' w:type='dxa'/><w:tblBorders>"
+  if !layout.widths.is_empty() && layout.widths.len() != n || !layout.aligns.is_empty() && layout.aligns.len() != n {
+    return Err("table layout does not match its columns")
+  }
+  let widths = if layout.widths.is_empty() { rows[0].iter().map(fn(s: String) { available / n }).collect() } else { layout.widths }
+  let mut total = 0
+  for w in widths {
+    if w < 1 {
+      return Err("invalid column width")
+    }
+    total += w
+  }
+  if total > available {
+    return Err("table too wide")
+  }
+  for i in 0..<layout.merges.len() {
+    let m = layout.merges[i]
+    if m.row < 0 || m.col < 0 || m.rows < 1 || m.cols < 1 || m.rows * m.cols < 2 || m.row + m.rows > rows.len() || m.col + m.cols > n {
+      return Err("invalid table merge")
+    }
+    for j in 0..<i {
+      let o = layout.merges[j]
+      if m.row < o.row + o.rows && o.row < m.row + m.rows && m.col < o.col + o.cols && o.col < m.col + m.cols {
+        return Err("overlapping table merge")
+      }
+    }
+  }
+  let width = if layout.widths.is_empty() { available } else { total }
+  let mut body = "<w:tbl><w:tblPr><w:tblW w:w='" + width.to_string() + "' w:type='dxa'/><w:tblBorders>"
   for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
     body += "<w:" + side + " w:val='single' w:sz='4' w:color='B5C8D3'/>"
   }
-  body += "</w:tblBorders></w:tblPr><w:tblGrid>"
-  for col in rows[0] { body += "<w:gridCol w:w='" + width + "'/>" }
+  body += "</w:tblBorders>" + (if layout.widths.is_empty() { "" } else { "<w:tblLayout w:type='fixed'/>" }) + "</w:tblPr><w:tblGrid>"
+  for w in widths { body += "<w:gridCol w:w='" + w.to_string() + "'/>" }
   body += "</w:tblGrid>"
   for i in 0..<rows.len() {
-    if rows[i].len() != rows[0].len() {
+    if rows[i].len() != n {
       return Err("ragged table")
     }
+    let heading = layout.header && i == 0
     body += "<w:tr>"
-    for s in rows[i] {
-      body += "<w:tc><w:tcPr><w:tcW w:w='" + width + "' w:type='dxa'/>"
-      if i == 0 { body += "<w:shd w:val='clear' w:fill='DCEEF0'/>" }
-      body += "</w:tcPr>" + paragraph(Paragraph { runs: [Run { text: s, bold: i == 0, .. }], .. })? + "</w:tc>"
+    if heading && rows.len() > 1 { body += "<w:trPr><w:tblHeader/></w:trPr>" }
+    for j in 0..<n {
+      let s = rows[i][j]
+      let mut span = 1
+      let mut vertical = ""
+      let mut covered = false
+      for m in layout.merges {
+        if i < m.row || i >= m.row + m.rows || j < m.col || j >= m.col + m.cols { continue }
+        if s != "" && (i != m.row || j != m.col) {
+          return Err("table merge hides content")
+        }
+        if j > m.col { covered = true }
+        span = m.cols
+        if m.rows > 1 { vertical = if i == m.row { "<w:vMerge w:val='restart'/>" } else { "<w:vMerge/>" } }
+      }
+      if covered { continue }
+      let mut size = 0
+      for k in j..<(j + span) { size += widths[k] }
+      body += "<w:tc><w:tcPr><w:tcW w:w='" + size.to_string() + "' w:type='dxa'/>"
+      if span > 1 { body += "<w:gridSpan w:val='" + span.to_string() + "'/>" }
+      body += vertical
+      if heading { body += "<w:shd w:val='clear' w:fill='DCEEF0'/>" }
+      let align = if layout.aligns.is_empty() { "" } else { layout.aligns[j] }
+      body += "</w:tcPr>" + paragraph(Paragraph { runs: [Run { text: s, bold: heading, .. }], align, .. })? + "</w:tc>"
     }
     body += "</w:tr>"
   }
@@ -110,7 +187,8 @@ pub fn build_page(d: Document, page: Page) -> Result[ox.Package, String] {
     let rid = "rId" + id
     match d.blocks[i] {
       Para(p) => { body += paragraph(p)? },
-      Table(rows) => { body += table(rows, page.width - 2 * page.margin)? },
+      Table(rows) => { body += table(rows, TableLayout { .. }, page.width - 2 * page.margin)? },
+      LaidOut(rows, layout) => { body += table(rows, layout, page.width - 2 * page.margin)? },
       BreakPage => { body += "<w:p><w:r><w:br w:type='page'/></w:r></w:p>" },
       Hyperlink(label, url) => {
         if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("mailto:") {
@@ -186,4 +264,134 @@ pub fn paragraphs(p: ox.Package) -> Result[Array[String], String] {
   let mut lines: Array[String] = []
   for para in body.children_named("w:p") { lines = lines.push(ox.text_nodes(para, "w:t").join("")) }
   Ok(lines)
+}
+
+fn plain(el: xml.Element) -> String {
+  match el.name {
+    "w:t" => el.text_content(),
+    "w:br" | "w:cr" => "\n",
+    "w:tab" => "\t",
+    // The fallback repeats the text of a drawing.
+    "w:pPr" | "w:rPr" | "mc:Fallback" => "",
+    _ => ox.elements(el).iter().map(plain).collect().join(""),
+  }
+}
+
+fn grid_count(row: xml.Element, holder: String, name: String) -> Result[Int, String] {
+  let count = match row.first_child(holder) { Some(pr) => pr.first_child(name), None => None }
+  match count { Some(el) => el.attr("w:val").unwrap_or("").to_int().ok_or("invalid " + name), None => Ok(0) }
+}
+
+// Text of the tables directly in the body, by table, row and column. A merged
+// area has its text in the top left cell and empty strings elsewhere.
+pub fn tables(p: ox.Package) -> Result[Array[Array[Array[String]]], String] {
+  let body = ox.element(p, p.main)?.first_child("w:body").ok_or("not a Word document")?
+  let mut out: Array[Array[Array[String]]] = []
+  for table in body.children_named("w:tbl") {
+    let mut rows: Array[Array[String]] = []
+    for tr in table.children_named("w:tr") {
+      let mut row: Array[String] = []
+      let blank = fn(count: Int) -> Array[String] { (0..<count).map(fn(i: Int) { "" }).collect() }
+      row = row.concat(blank(grid_count(tr, "w:trPr", "w:gridBefore")?))
+      for tc in tr.children_named("w:tc") {
+        let merge = match tc.first_child("w:tcPr") { Some(pr) => pr.first_child("w:vMerge"), None => None }
+        let hidden = match merge { Some(m) => m.attr("w:val") != Some("restart"), None => false }
+        row = row.push(if hidden { "" } else { tc.children_named("w:p").iter().map(plain).collect().join("\n") })
+        row = row.concat(blank(grid_count(tc, "w:tcPr", "w:gridSpan")? - 1))
+      }
+      rows = rows.push(row.concat(blank(grid_count(tr, "w:trPr", "w:gridAfter")?)))
+    }
+    out = out.push(rows)
+  }
+  Ok(out)
+}
+
+// Bookmarks, comments and paragraph ids must stay unique in the document.
+fn copies(el: xml.Element, records: Array[Array[(String, String)]]) -> Result[Array[xml.Node], String] {
+  let mut out: Array[xml.Node] = []
+  for k in 0..<records.len() {
+    let unique = if k == 0 { el } else {
+      ox.transform(el, fn(e: xml.Element) -> Result[Option[xml.Element], String] {
+        if ["w:bookmarkStart", "w:bookmarkEnd", "w:commentRangeStart", "w:commentRangeEnd", "w:commentReference"].contains(e.name) {
+          return Ok(None)
+        }
+        let attrs = e.attrs.iter().filter(fn(a: (String, String)) { a.0 != "w14:paraId" && a.0 != "w14:textId" }).collect()
+        Ok(Some(xml.Element { name: e.name, attrs, children: e.children }))
+      })?.unwrap()
+    }
+    out = out.push(xml.El(ox.fill(unique, records[k])?))
+  }
+  Ok(out)
+}
+
+fn repeat_child(parent: xml.Element, name: String, index: Int, records: Array[Array[(String, String)]]) -> Result[xml.Element, String] {
+  let mut children: Array[xml.Node] = []
+  let mut seen = 0
+  let mut found = false
+  for node in parent.children {
+    if let xml.El(el) = node {
+      if el.name == name {
+        seen += 1
+        if seen == index + 1 {
+          found = true
+          children = children.concat(copies(el, records)?)
+          continue
+        }
+      }
+    }
+    children = children.push(node)
+  }
+  if !found {
+    return Err("no " + name + " at index " + index.to_string())
+  }
+  if name == "w:tr" && seen == 1 && records.is_empty() {
+    return Err("cannot remove the only row of a table")
+  }
+  Ok(ox.with_children(parent, children))
+}
+
+fn with_body(p: ox.Package, change: fn(xml.Element) -> Result[xml.Element, String]) -> Result[ox.Package, String] {
+  let root = ox.element(p, p.main)?
+  let body = change(root.first_child("w:body").ok_or("not a Word document")?)?
+  let children = root.children.iter().map(fn(node: xml.Node) -> xml.Node {
+    match node { xml.El(e) => if e.name == "w:body" { xml.El(body) } else { node }, _ => node }
+  }).collect()
+  ox.inspect(ox.with_xml(p, p.main, ox.with_children(root, children))?.entries)
+}
+
+// Repeat a table row for each record and fill its placeholders. Indices are
+// zero based among the tables and rows directly in the body. Without records
+// the row is removed.
+pub fn repeat_row(p: ox.Package, table: Int, row: Int, records: Array[Array[(String, String)]]) -> Result[ox.Package, String] {
+  with_body(p, fn(body: xml.Element) -> Result[xml.Element, String] {
+    let target = body.children_named("w:tbl").get(table).ok_or("no table at index " + table.to_string())?
+    let updated = repeat_child(target, "w:tr", row, records)?
+    let mut seen = 0
+    let mut children: Array[xml.Node] = []
+    for node in body.children {
+      let mut next = node
+      if let xml.El(e) = node {
+        if e.name == "w:tbl" {
+          if seen == table { next = xml.El(updated) }
+          seen += 1
+        }
+      }
+      children = children.push(next)
+    }
+    Ok(ox.with_children(body, children))
+  })
+}
+
+// Repeat a paragraph, with the same index as in paragraphs.
+pub fn repeat_paragraph(p: ox.Package, index: Int, records: Array[Array[(String, String)]]) -> Result[ox.Package, String] {
+  with_body(p, fn(body: xml.Element) -> Result[xml.Element, String] {
+    if let Some(el) = body.children_named("w:p").get(index) {
+      if let Some(pr) = el.first_child("w:pPr") {
+        if pr.first_child("w:sectPr").is_some() {
+          return Err("cannot repeat the last paragraph of a section")
+        }
+      }
+    }
+    repeat_child(body, "w:p", index, records)
+  })
 }

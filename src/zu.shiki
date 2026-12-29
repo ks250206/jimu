@@ -1,0 +1,86 @@
+module zu
+
+import ooxml as ox
+import std.xml
+
+// Chart kinds shared by workbooks and slides.
+pub enum Kind { Column, Bar, Line, Pie, Scatter }
+
+pub(pkg) struct Series { pub name: String, pub categories: String, pub values: String, pub points: Int }
+
+pub(pkg) fn reference(tag: String, formula: String, cache: String) -> String {
+  "<c:" + tag + "><c:f>" + xml.escape(formula) + "</c:f>" + cache + "</c:" + tag + ">"
+}
+
+// New workbooks have no theme, so every colour is written out.
+fn paint(i: Int) -> String {
+  let colors = ["00776F", "ED9846", "5980C1", "774E88", "99801C", "A82B46"]
+  "<a:solidFill><a:srgbClr val='" + colors[i % colors.len()] + "'/></a:solidFill>"
+}
+
+fn line(width: Int, fill: String) -> String { "<a:ln w='" + width.to_string() + "'>" + fill + "</a:ln>" }
+
+fn gray() -> String { "<c:spPr>" + line(9525, "<a:solidFill><a:srgbClr val='BFC8CC'/></a:solidFill>") + "</c:spPr>" }
+
+fn marker(i: Int) -> String {
+  "<c:marker><c:symbol val='circle'/><c:size val='6'/><c:spPr>" + paint(i) + "</c:spPr></c:marker>"
+}
+
+fn slices(count: Int) -> String {
+  let mut out = ""
+  for i in 0..<count {
+    out += "<c:dPt><c:idx val='" + i.to_string() + "'/><c:spPr>" + paint(i) + line(9525, "<a:solidFill><a:srgbClr val='FFFFFF'/></a:solidFill>") + "</c:spPr></c:dPt>"
+  }
+  out
+}
+
+fn heading(text: String, upright: Bool) -> String {
+  "<c:title><c:tx><c:rich><a:bodyPr" + (if upright { " rot='-5400000' vert='horz'" } else { "" }) + "/><a:p><a:r><a:rPr lang='ja-JP'/><a:t>" + xml.escape(text) + "</a:t></a:r></a:p></c:rich></c:tx><c:overlay val='0'/></c:title>"
+}
+
+fn axis(tag: String, id: Int, other: Int, position: String, title: String, grid: Bool, tail: String) -> String {
+  "<c:" + tag + "><c:axId val='" + id.to_string() + "'/><c:scaling><c:orientation val='minMax'/></c:scaling><c:delete val='0'/><c:axPos val='" + position + "'/>" +
+    (if grid { "<c:majorGridlines>" + gray() + "</c:majorGridlines>" } else { "" }) + (if title == "" { "" } else { heading(title, position == "l") }) +
+    "<c:majorTickMark val='out'/><c:minorTickMark val='none'/><c:tickLblPos val='nextTo'/>" + gray() + "<c:crossAx val='" + other.to_string() + "'/><c:crosses val='autoZero'/>" + tail + "</c:" + tag + ">"
+}
+
+// extra follows the chart, for example a link to an embedded workbook.
+pub(pkg) fn chart(kind: Kind, title: String, x_title: String, y_title: String, series: Array[Series], extra: String) -> Result[String, String] {
+  if series.is_empty() || kind == Pie && series.len() != 1 {
+    return Err("a pie chart needs one series, other charts at least one")
+  }
+  if kind == Pie && (x_title != "" || y_title != "") {
+    return Err("a pie chart has no axes")
+  }
+  let mut body = ""
+  for i in 0..<series.len() {
+    let s = series[i]
+    let id = i.to_string()
+    body += "<c:ser><c:idx val='" + id + "'/><c:order val='" + id + "'/><c:tx>" + s.name + "</c:tx>"
+    body += match kind {
+      Column | Bar => "<c:spPr>" + paint(i) + "</c:spPr><c:invertIfNegative val='0'/>",
+      Line => "<c:spPr>" + line(28575, paint(i)) + "</c:spPr>" + marker(i),
+      Scatter => "<c:spPr>" + line(19050, "<a:noFill/>") + "</c:spPr>" + marker(i),
+      Pie => slices(s.points),
+    }
+    body += if kind == Scatter { "<c:xVal>" + s.categories + "</c:xVal><c:yVal>" + s.values + "</c:yVal>" } else { "<c:cat>" + s.categories + "</c:cat><c:val>" + s.values + "</c:val>" }
+    if kind == Line || kind == Scatter { body += "<c:smooth val='0'/>" }
+    body += "</c:ser>"
+  }
+  let ids = "<c:axId val='100001'/><c:axId val='100002'/>"
+  let category = "<c:auto val='1'/><c:lblAlgn val='ctr'/><c:lblOffset val='100'/><c:noMultiLvlLbl val='0'/>"
+  let between = "<c:crossBetween val='between'/>"
+  let upright = axis("catAx", 100001, 100002, "b", x_title, false, category) + axis("valAx", 100002, 100001, "l", y_title, true, between)
+  let plain = "<c:varyColors val='0'/>"
+  let plot = match kind {
+    Column => "<c:barChart><c:barDir val='col'/><c:grouping val='clustered'/>" + plain + body + "<c:gapWidth val='80'/>" + ids + "</c:barChart>" + upright,
+    // The category axis of horizontal bars is the vertical one.
+    Bar => "<c:barChart><c:barDir val='bar'/><c:grouping val='clustered'/>" + plain + body + "<c:gapWidth val='80'/>" + ids + "</c:barChart>" + axis("catAx", 100001, 100002, "l", x_title, false, category) + axis("valAx", 100002, 100001, "b", y_title, true, between),
+    Line => "<c:lineChart><c:grouping val='standard'/>" + plain + body + "<c:marker val='1'/>" + ids + "</c:lineChart>" + upright,
+    Pie => "<c:pieChart><c:varyColors val='1'/>" + body + "<c:firstSliceAng val='0'/></c:pieChart>",
+    Scatter => "<c:scatterChart><c:scatterStyle val='lineMarker'/>" + plain + body + ids + "</c:scatterChart>" + axis("valAx", 100001, 100002, "b", x_title, false, "<c:crossBetween val='midCat'/>") + axis("valAx", 100002, 100001, "l", y_title, true, "<c:crossBetween val='midCat'/>"),
+  }
+  let top = if title == "" { "" } else { heading(title, false) }
+  let legend = if series.len() > 1 || kind == Pie { "<c:legend><c:legendPos val='r'/><c:overlay val='0'/></c:legend>" } else { "" }
+  Ok("<c:chartSpace xmlns:c='http://schemas.openxmlformats.org/drawingml/2006/chart' xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main' xmlns:r='" + ox.office() + "'><c:roundedCorners val='0'/><c:chart>" + top + "<c:autoTitleDeleted val='" + (if title == "" { "1" } else { "0" }) + "'/><c:plotArea><c:layout/>" + plot + "</c:plotArea>" + legend + "<c:plotVisOnly val='1'/><c:dispBlanksAs val='gap'/></c:chart>" + extra + "</c:chartSpace>")
+}

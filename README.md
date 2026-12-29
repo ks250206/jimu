@@ -69,19 +69,47 @@ let result = ox.render(source, [("name", "試料 A"), ("value", "2.5 V")])?
 - 結合範囲に書く場合は左上の番地を指定してください。ほかの位置への直接書き込みはエラーになります。
 - Grid.validations は範囲と入力規則の組の配列です。Choices はカンマ、二重引用符、改行を含まない項目を受け取り、区切りを含めて UTF-16 で255コード単位までです。Between は上下限を含む数値を許可します。どちらも空欄を許します。閲覧ソフトでの入力時に適用されます。
 - Grid.scales に ColorScale を渡すと、最小値から最大値まで2色で塗り分けます。area は A1:B2 形式、low と high は6桁の RGB です。入力規則と色の適用範囲は行列編集に合わせて移動します。
-- edit_grid は出力前の Grid に対し1始まりの位置で InsertRow、DeleteRow、InsertColumn、DeleteColumn を適用します。同じシート内の大文字 A1 参照、絶対参照、範囲の端点、列全体（A:A）や行全体（1:5）の参照を調整します。削除した参照先、他シート参照、文字列リテラルなどはエラーとして扱います。既存ファイル全体の参照を書き換える操作は対象外です。
+- edit_grid は出力前の Grid に対し1始まりの位置で InsertRow、DeleteRow、InsertColumn、DeleteColumn を適用します。同じシート内の大文字 A1 参照、絶対参照、範囲の端点、列全体（A:A）や行全体（1:5）の参照を調整します。削除した参照先、他シート参照、文字列リテラルなどはエラーとして扱います。既存ファイルの行を増やす場合は repeat_row を使います。
+- Grid.charts に Chart を渡すとグラフを作ります。area の1行目が系列名、1列目が項目（散布図では x の値）、残りが値です。kind は zu.Column、Bar、Line、Pie、Scatter、at は左上の番地、width と height は mm です。既存ブックには add_chart で追加します。
+
+~~~shiki
+import jimu.zu
+let chart = x.Chart { area: "A1:C13", at: "E2", kind: zu.Line, title: "売上", y_title: "万円", .. }
+let result = x.add_chart(book, "月別", chart)?
+~~~
+
+### 行の繰り返し
+
+`masu.repeat_row(package, シート名, 行番号, records)` は、{{name}} を書いた雛形の1行を件数分に増やします。行番号は1始まりです。セル全体が1つの変数なら数値や日付の型を保ちます。
+
+~~~shiki
+let rows = [[("item", x.Text("りんご")), ("price", x.Number(120.0))], [("item", x.Text("みかん")), ("price", x.Number(80.0))]]
+let filled = x.repeat_row(book, "明細", 3, rows)?
+~~~
+
+- 書式、行の高さ、1行内の結合を複製します。雛形行の数式は各行に合わせます。下の行、SUM(D3:D3) のような合計範囲、他シートの数式、名前付き範囲、印刷範囲、条件付き書式、入力規則、フィルター、Excel テーブル、図の位置、グラフの範囲も合わせて更新します。
+- 0件なら雛形の変数と値を消し、書式だけの行を1行残します。残りの変数は続けて ooxml.render で差し込めます。
+- 雛形行にかかる複数行の結合、雛形行以下のコメント、ピボットテーブルがあるシート、雛形行の配列数式はエラーです。複数シートにまたがる参照（Sheet1:Sheet3!A1）もエラーです。シートの XML は展開後も256 KiBまでです。
 
 ### 大きいシート
 
 [行単位の例](examples/stream/src/main.shiki) は examples/stream で shiki run --target native --policy policy.json を実行できます。large.xlsx が存在しないディレクトリで実行してください。
 
 - write_rows は1始まりの行番号から値の配列を生成し、単一シートを ZIP へ順次出力します。
+- write_sheets は書式付きの複数シートを順次出力します。SheetRows の grid には見出し行と列幅・固定行・結合・グラフなどを指定し、count と row で続きの行を渡します。row はシート上の行番号を受け取り、Field の配列を返します。Field.style は渡した Style の番号です。
 - fold_rows は実在する各行の番号と番地から Cell への辞書を渡します。指定シートだけを逐次展開し、共有文字列はメモリに載せます。明示的な行番号とセル番地を持つ通常の UTF-8 XML が対象です。コメント、CDATA、接頭辞付きの行タグは対象外です。
 - 上限はタグを含む1行、共有文字列、ブック定義、各リレーションにつきそれぞれ256 KiB、単一 ZIP 部品256 MiB、合計512 MiBです。大きなシートを保存した後に読み戻す場合も fold_rows を使います。
 
 ## PowerPoint と Word
 
 - emaku.build_sized はスライドの幅と高さを EMU で受け取ります。add_styled は書体・色・サイズ・箇条書きなど、add_shape は矩形・楕円・矢印・線などを指定できます。画像は PNG と JPEG を受け取ります。arrange は作成中の資料に対し0始まりのスライド番号の配列で複製、並べ替え、削除を行います。slide_text は既存資料から表示順にテキストを抽出します。
+- emaku.with_title はレイアウトのタイトル枠に文字を入れます。アウトライン表示やスライド一覧に題名が出ます。with_notes は発表者ノートを付け、slide_notes は既存資料のノートを表示順に返します。
+- emaku.add_chart は編集できるグラフを置きます。Chart には categories と、系列名と値の組の配列 series を渡します。データのブックを資料に埋め込みます。種類は Excel と同じです。
+- emaku.repeat_slide は既存資料の1枚を件数分に複製し、本文とノートの変数を差し込みます。番号は0始まりです。画像は共有します。グラフ、SmartArt、動画などを含むスライドと0件はエラーです。
+- shorui.Paragraph には align（left、center、right、justify）、前後の間隔 before と after（twip）、行間 line（%）を指定できます。
+- shorui.append_layout は TableLayout で列幅 widths（twip）、列ごとの配置 aligns、セル結合 merges、見出し行の有無 header を指定した表を作ります。結合で隠れるセルは空文字列にしてください。見出し行はページごとに繰り返します。
+- shorui.tables は本文直下の表を、表・行・列の順の文字列の配列で返します。結合したセルの文字は左上だけに入ります。入れ子の表は対象外です。
+- shorui.repeat_row（表の番号、行の番号）と repeat_paragraph（paragraphs と同じ番号）は、既存文書の行や段落を件数分に増やして変数を差し込みます。番号は0始まりです。0件なら取り除きます。
 - shorui.append_block で BreakPage、Items、Hyperlink、Picture を追加します。画像サイズは EMU、build_page の用紙と余白は twip（1/20ポイント）です。ヘッダー、フッター、ページ番号を指定できます。paragraphs は本文直下の段落テキストを取得します。
 - [実行例](examples/report/src/main.shiki) と [相互運用テスト](examples/report/interop.py) に3形式の設定と検証手順があります。
 
@@ -94,7 +122,7 @@ let result = ox.render(source, [("name", "試料 A"), ("value", "2.5 V")])?
 
 ## 既存ファイルの編集
 
-[編集操作と制約](EDITOR.md) に、行の繰り返し、グラフ、ピボット、スライド複製、画像、Word のコメントなどをまとめました。追加の Python 依存はこのファイル編集機能だけで使います。通常の Shiki API は従来どおり単独で利用できます。
+[編集操作と制約](EDITOR.md) に、ピボット、アニメーション、画像の差し替え、Word の目次とコメントなど、Python のライブラリを使う操作をまとめました。行・段落・スライドの繰り返しとグラフの作成は上記の Shiki API だけでできます。追加の Python 依存はこのファイル編集機能だけで使います。通常の Shiki API は従来どおり単独で利用できます。
 
 ## API と互換性
 

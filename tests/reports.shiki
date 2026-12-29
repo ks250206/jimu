@@ -1,0 +1,130 @@
+import jimu.ooxml as ox
+import jimu.masu as x
+import jimu.shorui as w
+import jimu.emaku as p
+import jimu.zu
+
+fn with_part(p: ox.Package, path: String, value: String) -> ox.Package {
+  let mut entries = p.entries
+  for i in 0..<entries.len() { if entries[i].name == path { entries[i] = ox.part(path, value).unwrap() } }
+  ox.inspect(entries).unwrap()
+}
+
+fn text(s: String) -> x.Field { x.Field { value: x.Text(s), .. } }
+fn formula(s: String) -> x.Field { x.Field { formula: s, .. } }
+fn formula_at(s: x.Sheet, at: String) -> String { s.cells.get(at).unwrap().formula.unwrap() }
+
+@test fn repeat_sheet_row() {
+  let grid = x.Grid {
+    name: "売 上", rows: [[text("{{title}}")], [text("品"), text("額"), text("比")], [text("{{item}}様"), text("{{n}}"), formula("B3/SUM(B$3:B$3)"), text("固定")], [text("計"), formula("SUM(B3:B3)")]],
+    merges: ["A1:C1", "D3:E3"], heights: [20.0, 15.0, 30.0], filter: "A2:C3", validations: [("B3:B3", x.Between(0.0, 100.0))], scales: [x.ColorScale { area: "B3:B3", low: "FFFFFF", high: "00776F" }],
+    charts: [x.Chart { area: "A2:B3", at: "A6", title: "図", .. }], ..
+  }
+  let book = x.build([grid, x.Grid { name: "別", rows: [[formula("'売 上'!B4"), formula("B4")]], .. }], []).unwrap()
+  let records = [[("item", x.Text("甲")), ("n", x.Number(3.0))], [("item", x.Text("乙")), (" n ", x.Number(5.0))], [("item", x.Text("丙")), ("n", x.Blank)]]
+  let result = x.repeat_row(book, "売 上", 3, records).unwrap()
+  let s = x.sheet(result, "売 上").unwrap()
+  assert x.table(s, "A3", "B6").unwrap() == [["甲様", "3"], ["乙様", "5"], ["丙様", ""], ["計", ""]]
+  assert s.cells.get("B4").unwrap().value == x.Number(5.0) && s.cells.get("D5").unwrap().value == x.Text("固定")
+  assert formula_at(s, "C4") == "B4/SUM(B$3:B$5)" && formula_at(s, "B6") == "SUM(B3:B5)"
+  let other = x.sheet(result, "別").unwrap()
+  assert formula_at(other, "A1") == "'売 上'!B6" && formula_at(other, "B1") == "B4"
+  let body = ox.element(result, s.path).unwrap().to_string()
+  for part in ["A1:C1", "D3:E3", "D4:E4", "D5:E5", "A2:C5", "sqref=\"B3:B5\""] {
+    assert body.contains(part)
+  }
+  assert ox.element(result, "xl/charts/chart1.xml").unwrap().to_string().contains("$B$3:$B$5")
+  assert ox.element(result, "xl/drawings/drawing1.xml").unwrap().to_string().contains("<xdr:row>7</xdr:row>")
+  assert x.sheet(ox.render(result, [("title", "表")]).unwrap(), "売 上").unwrap().cells.get("A1").unwrap().value == x.Text("表")
+  let none = x.sheet(x.repeat_row(book, "売 上", 3, []).unwrap(), "売 上").unwrap()
+  assert none.cells.get("A3").unwrap().value == x.Blank && formula_at(none, "B4") == "SUM(B3:B3)"
+  assert x.repeat_row(book, "売 上", 3, [[("item", x.Text("a"))]]).unwrap_err().contains("n")
+  assert x.repeat_row(book, "売 上", 9, records).is_err() && x.repeat_row(book, "売 上", 0, records).is_err()
+  let tall = x.build([x.Grid { name: "表", rows: [[text("{{a}}")], [text("")]], merges: ["B1:B2"], .. }], []).unwrap()
+  assert x.repeat_row(tall, "表", 1, [[("a", x.Blank)], [("a", x.Blank)]]).unwrap_err().contains("merge")
+}
+
+@test fn repeat_shared_formulas() {
+  let base = x.workbook("表", []).unwrap()
+  let path = "xl/worksheets/sheet1.xml"
+  let row = fn(i: Int, body: String) -> String { "<row r='" + i.to_string() + "'>" + body + "</row>" }
+  let source = with_part(base, path, "<worksheet><sheetData>" + row(1, "<c r='A1'><v>1</v></c><c r='B1'><f t='shared' ref='B1:B3' si='0'>A1*$A$3</f><v>1</v></c>") +
+      row(2, "<c r='A2' t='inlineStr'><is><t>{{n}}</t></is></c><c r='B2'><f t='shared' si='0'/></c>") + row(3, "<c r='A3'><v>2</v></c><c r='B3'><f t='shared' si='0'/></c>") + "</sheetData><rowBreaks count='1'><brk id='3'/></rowBreaks></worksheet>")
+  let result = x.repeat_row(source, "表", 2, [[("n", x.Number(1.0))], [("n", x.Number(2.0))]]).unwrap()
+  let s = x.sheet(result, "表").unwrap()
+  assert [formula_at(s, "B1"), formula_at(s, "B2"), formula_at(s, "B3"), formula_at(s, "B4")] == ["A1*$A$4", "A2*$A$4", "A3*$A$4", "A4*$A$4"]
+  assert ox.element(result, path).unwrap().first_child("rowBreaks").unwrap().first_child("brk").unwrap().attr("id") == Some("4")
+}
+
+@test fn sheet_charts() {
+  let rows = [[text("x"), text("a's"), text("b")], [x.Field { value: x.Number(1.0), .. }, text("2"), text("3")]]
+  let c = x.Chart { area: "A1:C2", at: "E1", .. }
+  let grid = x.Grid { name: "a's", rows, charts: [c, x.Chart { kind: zu.Scatter, x_title: "横 & x", ..c }], .. }
+  let book = x.build([grid], []).unwrap()
+  let first = ox.element(book, "xl/charts/chart1.xml").unwrap().to_string()
+  assert first.contains("'a''s'!$B$2") || first.contains("&apos;a&apos;&apos;s&apos;!$B$2")
+  assert first.contains("numRef") && ox.element(book, "xl/charts/chart2.xml").unwrap().text_content().contains("横 & x")
+  let plain = x.build([x.Grid { charts: [], ..grid }], []).unwrap()
+  let twice = x.add_chart(x.add_chart(plain, "a's", c).unwrap(), "a's", x.Chart { kind: zu.Line, ..c }).unwrap()
+  assert twice.links.iter().filter(fn(l: ox.Link) { l.kind == "chart" }).count() == 2
+  assert twice.links.iter().filter(fn(l: ox.Link) { l.kind == "drawing" }).count() == 1
+  assert ox.decode(ox.encode(twice).unwrap()).is_ok()
+  for bad in [x.Chart { area: "A1:A2", ..c }, x.Chart { area: "A1:C1", ..c }, x.Chart { kind: zu.Pie, ..c }, x.Chart { width: 1, ..c }] {
+    assert x.add_chart(plain, "a's", bad).is_err()
+  }
+  let moved = x.edit_grid(grid, x.InsertRow, 1).unwrap()
+  assert moved.charts[0].area == "A2:C3" && moved.charts[0].at == "E2"
+}
+
+@test fn word_layout() {
+  let rows = [["品", "量", ""], ["", "予", "実"], ["a\nb", "1", "2"]]
+  let layout = w.TableLayout { widths: [3000, 1000, 1500], aligns: ["left", "right", "center"], merges: [w.Merge { row: 0, col: 1, cols: 2, .. }, w.Merge { row: 0, col: 0, rows: 2, .. }], .. }
+  let spaced = w.Paragraph { runs: [w.Run { text: "本文", .. }], align: "justify", before: 120, after: 60, line: 150, .. }
+  let doc = w.build(w.append(w.append_layout(w.document(), rows, layout), spaced)).unwrap()
+  assert w.tables(doc).unwrap() == [rows]
+  let body = ox.element(doc, doc.main).unwrap()
+  let pr = body.first_child("w:body").unwrap().first_child("w:p").unwrap().first_child("w:pPr").unwrap()
+  let spacing = pr.first_child("w:spacing").unwrap()
+  assert spacing.attr("w:before") == Some("120") && spacing.attr("w:after") == Some("60") && spacing.attr("w:line") == Some("360")
+  assert pr.first_child("w:jc").unwrap().attr("w:val") == Some("both")
+  for bad in [w.TableLayout { widths: [1], .. }, w.TableLayout { widths: [9000, 9000, 1], .. }, w.TableLayout { widths: [0, 1, 1], .. }, w.TableLayout { aligns: ["top", "left", "left"], .. }, w.TableLayout { merges: [w.Merge { row: 2, col: 0, cols: 2, .. }], .. }, w.TableLayout { merges: [w.Merge { row: 0, col: 1, cols: 3, .. }], .. }, w.TableLayout { merges: [layout.merges[0], w.Merge { row: 0, col: 2, rows: 2, .. }], .. }] {
+    assert w.build(w.append_layout(w.document(), rows, bad)).is_err()
+  }
+  assert w.build(w.append(w.document(), w.Paragraph { before: -1, ..spaced })).is_err()
+}
+
+@test fn repeat_word() {
+  let d = w.append_table(w.append_text(w.append_text(w.document(), "題"), "{{a}}と{{b}}"), [["甲", "乙"], ["{{a}}", "{{b}}"]])
+  let doc = w.build(d).unwrap()
+  let records = [[("a", "1"), ("b", "x\ny")], [("a", "2"), ("b", "<z>")]]
+  let rows = w.repeat_row(doc, 0, 1, records).unwrap()
+  assert w.tables(rows).unwrap() == [[["甲", "乙"], ["1", "x\ny"], ["2", "<z>"]]]
+  assert w.paragraphs(w.repeat_paragraph(rows, 1, records).unwrap()).unwrap() == ["題", "1とxy", "2と<z>"]
+  assert w.tables(w.repeat_row(doc, 0, 1, []).unwrap()).unwrap() == [[["甲", "乙"]]]
+  assert w.repeat_row(doc, 1, 0, records).is_err() && w.repeat_row(doc, 0, 2, records).is_err() && w.repeat_paragraph(doc, 5, records).is_err()
+  let marked = with_part(doc, doc.main, "<w:document><w:body><w:p w14:paraId='1'><w:bookmarkStart w:id='0' w:name='m'/><w:r><w:t>{{a}}</w:t></w:r><w:bookmarkEnd w:id='0'/></w:p></w:body></w:document>")
+  let xml = ox.element(w.repeat_paragraph(marked, 0, [[("a", "1")], [("a", "2")]]).unwrap(), doc.main).unwrap().to_string()
+  assert xml.split("bookmarkStart").len() == 2 && xml.split("paraId").len() == 2
+}
+
+@test fn slides() {
+  let c = p.Chart { title: "図", categories: ["1", "2"], series: [("a", [1.0, 2.5]), ("b", [3.0, 4.0])], .. }
+  let first = p.with_notes(p.with_title(p.add_text(p.slide(), p.mm(10, 50, 50, 20), "{{n}}"), "{{name}}様"), "原稿 {{n}}\n\n終")
+  let last = p.add_chart(p.with_title(p.slide(), "末"), p.mm(10, 50, 100, 80), c)
+  let deck = p.build(p.add_slide(p.add_slide(p.presentation(), first), last)).unwrap()
+  assert p.slide_notes(deck).unwrap() == ["原稿 {{n}}\n\n終", ""]
+  let records = [[("name", "甲"), ("n", "1")], [("name", "乙"), ("n", "2")], [("name", "丙"), ("n", "3")]]
+  let result = p.repeat_slide(p.repeat_slide(deck, 0, records).unwrap(), 1, [[], []]).unwrap()
+  assert p.slide_text(result).unwrap() == [["甲様", "1"], ["乙様", "2"], ["乙様", "2"], ["丙様", "3"], ["末"]]
+  assert p.slide_notes(result).unwrap()[2] == "原稿 2\n\n終"
+  assert ox.decode(ox.encode(result).unwrap()).is_ok()
+  assert p.repeat_slide(deck, 1, records).unwrap_err().contains("chart")
+  assert p.repeat_slide(deck, 2, records).is_err() && p.repeat_slide(deck, 0, []).is_err()
+  let data = ox.decode(ox.get(deck, "ppt/embeddings/chart2_2.xlsx").unwrap().data).unwrap()
+  assert x.table(x.sheet(data, "Data").unwrap(), "A1", "C3").unwrap() == [["", "a", "b"], ["1", "1", "3"], ["2", "2.5", "4"]]
+  let with_chart = fn(c: p.Chart) { p.build(p.add_slide(p.presentation(), p.add_chart(p.slide(), p.mm(1, 1, 50, 50), c))) }
+  assert with_chart(p.Chart { kind: zu.Scatter, ..c }).is_ok()
+  for bad in [p.Chart { categories: ["1"], ..c }, p.Chart { categories: [], series: [], ..c }, p.Chart { kind: zu.Pie, ..c }, p.Chart { kind: zu.Scatter, categories: ["a", "2"], ..c }] {
+    assert with_chart(bad).is_err()
+  }
+}

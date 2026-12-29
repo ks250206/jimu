@@ -2,7 +2,52 @@ import jimu.ooxml as ox
 import jimu.masu as x
 import jimu.shorui as w
 import jimu.emaku as p
+import jimu.zu
 import std.fs
+
+// Fill templates that repeat a row, a paragraph and a slide.
+async fn invoices() -> Result[Unit, String] effects { Async, FileSystem } {
+  let items = [("りんご", 120, 3), ("みかん", 80, 10), ("柿", 200, 2)]
+  let cells = items.iter().map(fn(item: (String, Int, Int)) {
+    [("item", x.Text(item.0)), ("price", x.Number(item.1.to_f64())), ("count", x.Number(item.2.to_f64()))]
+  }).collect()
+  let texts = items.iter().map(fn(item: (String, Int, Int)) { [("item", item.0), ("count", item.2.to_string())] }).collect()
+  let book = x.repeat_row(await ox.open("invoice.xlsx")?, "明細", 3, cells)?
+  let charted = x.add_chart(book, "明細", x.Chart { area: "A2:B5", at: "F20", kind: zu.Bar, title: "単価", .. })?
+  (await ox.save(ox.render(charted, [("title", "請求書")])?, "invoice_filled.xlsx"))?
+  let letter = await ox.open("items.docx")?
+  (await ox.save(w.repeat_paragraph(w.repeat_row(letter, 0, 1, texts)?, 0, texts)?, "items_filled.docx"))?
+  let deck = await ox.open("items.pptx")?
+  (await ox.save(p.repeat_slide(deck, 0, texts)?, "items_filled.pptx"))?
+  Ok(())
+}
+
+// Charts, titles, notes, column widths, merged cells and paragraph layout.
+async fn layouts() -> Result[Unit, String] effects { Async, FileSystem } {
+  let field = fn(value: x.Value) { x.Field { value, .. } }
+  let head = [field(x.Text("月")), field(x.Text("東")), field(x.Text("西"))]
+  let chart = x.Chart { area: "A1:C13", at: "E2", title: "売上", y_title: "万円", .. }
+  let months = x.SheetRows {
+    grid: x.Grid { name: "月別", rows: [head], widths: [10.0], freeze_rows: 1, charts: [chart, x.Chart { kind: zu.Line, at: "E20", ..chart }], .. },
+    count: 12,
+    row: fn(i: Int) { [field(x.Text((i - 1).to_string() + "月")), x.Field { value: x.Number(i.to_f64() * 1000.0), style: 1, .. }, x.Field { formula: "B" + i.to_string() + "/2", style: 1, .. }] },
+  }
+  let notes = x.SheetRows { grid: x.Grid { name: "備考", rows: [], .. }, count: 1, row: fn(i: Int) { [field(x.Text("a < b"))] } }
+  (await x.write_sheets("sheets.xlsx", [months, notes], [x.Style { format: "#,##0", .. }]))?
+  let right = w.Paragraph { runs: [w.Run { text: "2026年3月", .. }], align: "right", before: 120, after: 240, line: 150, .. }
+  let table = w.TableLayout {
+    widths: [3000, 1200, 1200], aligns: ["left", "right", "right"],
+    merges: [w.Merge { row: 0, col: 1, cols: 2, .. }, w.Merge { row: 0, col: 0, rows: 2, .. }], ..
+  }
+  let rows = [["品目", "数量", ""], ["", "予定", "実績"], ["甲", "10", "12"]]
+  let doc = w.build(w.append_layout(w.append(w.document(), right), rows, table))?
+  assert w.tables(doc)? == [rows]
+  (await ox.save(doc, "layout.docx"))?
+  let data = p.Chart { title: "売上", categories: ["1月", "2月"], series: [("東", [3.0, 5.0]), ("西", [2.0, 2.5])], .. }
+  let slide = p.add_chart(p.with_notes(p.with_title(p.slide(), "売上の推移"), "要点\n補足"), p.mm(20, 45, 280, 130), data)
+  (await ox.save(p.build(p.add_slide(p.presentation(), slide))?, "charts.pptx"))?
+  Ok(())
+}
 
 async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
   let source = await ox.open("input.xlsx")?
@@ -47,6 +92,7 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
     Ok(label)
   })?
   assert first_row == "試料"
+  (await layouts())?
   if await fs.exists("spaces.xlsx")? {
     let read = fn(acc: Int, i: Int, cells: Map[String, x.Cell]) -> Result[Int, String] {
       if cells.get("A1").ok_or("missing A1")?.value != x.Number(42.0) {
@@ -62,6 +108,7 @@ async fn main() -> Result[Unit, String] effects { Async, FileSystem, Console } {
     (await ox.save(x.set_cell(chained, "集計", "A1", x.Number(5.0))?, "unchained.xlsx"))?
     let letter = await ox.open("letter.docx")?
     (await ox.save(ox.render(letter, [("name", "試料 A")])?, "filled.docx"))?
+    (await invoices())?
     let jpeg = await fs.read_bytes("photo.jpg")?
     let pic = w.append_block(w.document(), w.Picture(jpeg, 360000, 180000))
     (await ox.save(w.build(pic)?, "photo.docx"))?

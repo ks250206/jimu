@@ -41,7 +41,7 @@ pub fn rels(path: String, body: String) -> Result[zip.Entry, String] {
 }
 
 pub fn create(main: String, entries: Array[zip.Entry], types: Array[(String, String)]) -> Result[Package, String] {
-  let mut body = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"jpg\" ContentType=\"image/jpeg\"/><Default Extension=\"png\" ContentType=\"image/png\"/>"
+  let mut body = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"jpg\" ContentType=\"image/jpeg\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"xlsx\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"/>"
   for (name, kind) in types {
     body += "<Override PartName=\"/" + xml.escape(name) + "\" ContentType=\"" + mime(kind) + "\"/>"
   }
@@ -512,15 +512,28 @@ fn render_element(el: xml.Element, bindings: Map[String, String]) -> Result[(xml
   Ok((updated, changed || dirty))
 }
 
-pub fn render(p: Package, values: Array[(String, String)]) -> Result[Package, String] {
-  let mut bindings: Map[String, String] = Map.new()
+pub(pkg) fn bindings[T](values: Array[(String, T)]) -> Result[Map[String, T], String] {
+  let mut out: Map[String, T] = Map.new()
   for (raw_key, value) in values {
     let name = raw_key.trim()
-    if name.is_empty() || bindings.get(name).is_some() {
+    if name.is_empty() || out.get(name).is_some() {
       return Err("invalid template key: " + name)
     }
-    bindings = bindings.insert(name, value.replace("\r\n", "\n").replace("\r", "\n"))
+    out = out.insert(name, value)
   }
+  Ok(out)
+}
+
+fn text_bindings(values: Array[(String, String)]) -> Result[Map[String, String], String] {
+  bindings(values.iter().map(fn(pair: (String, String)) { (pair.0, pair.1.replace("\r\n", "\n").replace("\r", "\n")) }).collect())
+}
+
+pub(pkg) fn fill(el: xml.Element, values: Array[(String, String)]) -> Result[xml.Element, String] {
+  Ok(render_element(el, text_bindings(values)?)?.0)
+}
+
+pub fn render(p: Package, values: Array[(String, String)]) -> Result[Package, String] {
+  let bindings = text_bindings(values)?
   let mut entries = p.entries
   let mut spreadsheet = false
   for i in 0..<entries.len() {
@@ -712,4 +725,118 @@ pub fn image_extension(data: Array[Int]) -> Result[String, String] {
     return Ok(".jpg")
   }
   Err("invalid PNG or JPEG container")
+}
+
+pub(pkg) fn rels_path(source: String) -> String {
+  let parts = source.split("/")
+  let n = parts.len() - 1
+  parts.slice(0, n).unwrap().push("_rels").push(parts[n] + ".rels").join("/")
+}
+
+pub(pkg) fn fresh_paths(p: Package, prefix: String, suffix: String, count: Int) -> Array[String] {
+  let mut out: Array[String] = []
+  let mut n = 1
+  while out.len() < count {
+    let path = prefix + n.to_string() + suffix
+    if p.indices.get(path.to_lower()).is_none() { out = out.push(path) }
+    n += 1
+  }
+  out
+}
+
+pub(pkg) fn fresh_path(p: Package, prefix: String, suffix: String) -> String { fresh_paths(p, prefix, suffix, 1)[0] }
+
+pub(pkg) fn fresh_id(p: Package, source: String) -> Result[String, String] {
+  let raw = match get(p, rels_path(source)) { Ok(e) => bytes.from_utf8(e.data)?, Err(_) => "" }
+  let mut n = 1
+  while raw.contains("rJimu" + n.to_string() + "\"") || raw.contains("rJimu" + n.to_string() + "'") { n += 1 }
+  Ok("rJimu" + n.to_string())
+}
+
+fn append(e: zip.Entry, children: Array[xml.Node]) -> Result[zip.Entry, String] {
+  if loses_markup(bytes.from_utf8(e.data)?) {
+    return Err(e.name + ": cannot preserve comment or processing instruction")
+  }
+  let root = parse(e)?
+  part(e.name, xml.Element { name: root.name, attrs: root.attrs, children: root.children.concat(children) }.to_string())
+}
+
+// Replace one part. Callers inspect the package after their last change.
+pub(pkg) fn with_xml(p: Package, name: String, el: xml.Element) -> Result[Package, String] {
+  let i = p.indices.get(name.to_lower()).ok_or("missing part: " + name)?
+  if loses_markup(bytes.from_utf8(p.entries[i].data)?) {
+    return Err(name + ": cannot preserve comment or processing instruction")
+  }
+  let mut entries = p.entries
+  entries[i] = part(entries[i].name, el.to_string())?
+  Ok(Package { entries, ..p })
+}
+
+// Add parts with their full content types, and relationships whose targets
+// are written relative to the source part.
+pub(pkg) fn extend(p: Package, parts: Array[(zip.Entry, String)], links: Array[Link]) -> Result[Package, String] {
+  let mut entries = p.entries
+  let types = p.indices.get("[content_types].xml").ok_or("missing content types")?
+  let mut overrides: Array[xml.Node] = []
+  for (e, kind) in parts {
+    entries = entries.push(e)
+    if kind != "" { overrides = overrides.push(xml.El(xml.Element { name: "Override", attrs: [("PartName", "/" + e.name), ("ContentType", kind)], children: [] })) }
+  }
+  if !overrides.is_empty() { entries[types] = append(entries[types], overrides)? }
+  let mut sources: Array[String] = []
+  for l in links { if !sources.contains(l.source) { sources = sources.push(l.source) } }
+  for source in sources {
+    let mut children: Array[xml.Node] = []
+    for l in links {
+      if l.source == source { children = children.push(xml.El(xml.parse(rel(l.id, l.kind, l.target))?)) }
+    }
+    let path = rels_path(source)
+    match p.indices.get(path.to_lower()) {
+      Some(i) => { entries[i] = append(entries[i], children)? },
+      None => { entries = entries.push(append(rels(path, "")?, children)?) },
+    }
+  }
+  inspect(entries)
+}
+
+// The part of an XML name after its prefix.
+pub(pkg) fn local(name: String) -> String {
+  match name.split_once(":") { Some((_, tail)) => tail, None => name }
+}
+
+pub(pkg) fn elements(el: xml.Element) -> Array[xml.Element] {
+  let mut out: Array[xml.Element] = []
+  for node in el.children { if let xml.El(e) = node { out = out.push(e) } }
+  out
+}
+
+// Rebuild a tree bottom up. None removes an element.
+pub(pkg) fn transform(el: xml.Element, f: fn(xml.Element) -> Result[Option[xml.Element], String]) -> Result[Option[xml.Element], String] {
+  let mut children: Array[xml.Node] = []
+  for node in el.children {
+    match node {
+      xml.El(e) => { if let Some(updated) = transform(e, f)? { children = children.push(xml.El(updated)) } },
+      _ => { children = children.push(node) },
+    }
+  }
+  f(xml.Element { name: el.name, attrs: el.attrs, children })
+}
+
+pub(pkg) fn with_attr(el: xml.Element, name: String, value: String) -> xml.Element {
+  let mut attrs = el.attrs
+  for i in 0..<attrs.len() {
+    if attrs[i].0 == name {
+      attrs[i] = (name, value)
+      return xml.Element { name: el.name, attrs, children: el.children }
+    }
+  }
+  xml.Element { name: el.name, attrs: attrs.push((name, value)), children: el.children }
+}
+
+pub(pkg) fn with_text(el: xml.Element, text: String) -> xml.Element {
+  xml.Element { name: el.name, attrs: el.attrs, children: [xml.Text(text)] }
+}
+
+pub(pkg) fn with_children(el: xml.Element, children: Array[xml.Node]) -> xml.Element {
+  xml.Element { name: el.name, attrs: el.attrs, children }
 }

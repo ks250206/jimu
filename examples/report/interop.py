@@ -1,4 +1,5 @@
 """Run from this directory with Shiki on PATH. Uses a fresh output directory."""
+import io
 import sys
 import os
 import shutil
@@ -12,6 +13,7 @@ import openpyxl
 import pptx
 import xlsxwriter
 from PIL import Image, ImageDraw
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 
 
 def fixture():
@@ -80,7 +82,93 @@ def fixture():
         dest.writestr("xl/calcChain.xml", f'<calcChain xmlns="{main}"><c r="B1" i="1"/></calcChain>')
 
 
+    # Templates with one row, one paragraph and one slide per record.
+    with xlsxwriter.Workbook("invoice.xlsx") as book:
+        sheet = book.add_worksheet("明細")
+        total = book.add_worksheet("要約")
+        money = book.add_format({"num_format": "#,##0", "border": 1})
+        sheet.merge_range("A1:D1", "{{title}}")
+        sheet.write_row("A2", ["品目", "単価", "数量", "金額"])
+        sheet.set_row(2, 24)
+        sheet.write_row("A3", ["{{item}} 様", "{{price}}", "{{count}}"], money)
+        sheet.write_formula("D3", "=B3*C3", money)
+        sheet.write("A4", "合計")
+        sheet.write_formula("D4", "=SUM(D3:D3)", money)
+        sheet.conditional_format("D3:D3", {"type": "data_bar"})
+        sheet.print_area("A1:D4")
+        total.write_formula("A1", "=明細!D4")
+        chart = book.add_chart({"type": "column"})
+        chart.add_series({"categories": "=明細!$A$3:$A$3", "values": "=明細!$D$3:$D$3"})
+        sheet.insert_chart("F3", chart)
+    items = docx.Document()
+    items.add_paragraph("{{item}}: {{count}}", style="List Bullet")
+    table = items.add_table(2, 2)
+    for cell, text in zip(table._cells, ["品目", "数量", "{{item}}", "{{count}}"]):
+        cell.text = text
+    items.save("items.docx")
+    deck = pptx.Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[5])
+    slide.shapes.title.text = "{{item}}"
+    slide.shapes.add_picture("chart.png", 0, 2000000)
+    slide.notes_slide.notes_text_frame.text = "{{count}} 個"
+    deck.slides.add_slide(deck.slide_layouts[5]).shapes.title.text = "終"
+    deck.save("items.pptx")
+
+
+def verify_templates():
+    names, counts = ["りんご", "みかん", "柿"], ["3", "10", "2"]
+    book = openpyxl.load_workbook("invoice_filled.xlsx")
+    sheet = book["明細"]
+    assert sheet["A1"].value == "請求書"
+    prices = [120, 80, 200]
+    for i, row in enumerate(sheet["A3:D5"]):
+        n = i + 3
+        assert [c.value for c in row] == [names[i] + " 様", prices[i], int(counts[i]), f"=B{n}*C{n}"]
+        assert row[3].number_format == "#,##0" and sheet.row_dimensions[n].height == 24
+    assert sheet["D6"].value == "=SUM(D3:D5)" and book["要約"]["A1"].value == "=明細!D6"
+    assert sheet.print_area == "'明細'!$A$1:$D$6"
+    assert [str(rule.sqref) for rule in sheet.conditional_formatting] == ["D3:D5"]
+    old, new = sorted(sheet._charts, key=lambda chart: chart.anchor._from.row)
+    assert old.series[0].val.numRef.f == "明細!$D$3:$D$5" and new.series[0].val.numRef.f == "'明細'!$B$3:$B$5"
+    items = docx.Document("items_filled.docx")
+    pairs = [list(pair) for pair in zip(names, counts)]
+    assert [[c.text for c in row.cells] for row in items.tables[0].rows] == [["品目", "数量"], *pairs]
+    assert [p.text for p in items.paragraphs] == [f"{a}: {b}" for a, b in pairs]
+    assert {p.style.name for p in items.paragraphs} == {"List Bullet"}
+    deck = pptx.Presentation("items_filled.pptx")
+    assert [s.shapes.title.text for s in deck.slides] == [*names, "終"]
+    copies = list(deck.slides)[:3]
+    assert [s.notes_slide.notes_text_frame.text for s in copies] == [f"{n} 個" for n in counts]
+    assert all(s.notes_slide.part.part_related_by(RT.SLIDE) is s.part for s in copies)
+    assert {s.shapes[1].image.blob for s in copies} == {Path("chart.png").read_bytes()}
+
+
+def verify_layouts():
+    book = openpyxl.load_workbook("sheets.xlsx")
+    assert book.sheetnames == ["月別", "備考"] and book["備考"]["A1"].value == "a < b"
+    sheet = book["月別"]
+    assert sheet.max_row == 13 and sheet.freeze_panes == "A2"
+    assert [c.value for c in sheet[13]] == ["12月", 13000, "=B13/2"] and sheet["B13"].number_format == "#,##0"
+    assert [len(chart.series) for chart in sheet._charts] == [2, 2]
+    doc = docx.Document("layout.docx")
+    layout = doc.paragraphs[0].paragraph_format
+    assert layout.alignment == 2 and layout.line_spacing == 1.5
+    assert (layout.space_before.pt, layout.space_after.pt) == (6, 12)
+    table = doc.tables[0]
+    assert [c.width.twips for c in table.columns] == [3000, 1200, 1200]
+    assert table.cell(0, 0)._tc is table.cell(1, 0)._tc and table.cell(0, 1)._tc is table.cell(0, 2)._tc
+    slide = pptx.Presentation("charts.pptx").slides[0]
+    assert slide.shapes.title.text == "売上の推移"
+    assert slide.notes_slide.notes_text_frame.text == "要点\n補足"
+    chart = next(s for s in slide.shapes if s.has_chart).chart
+    assert [(s.name, list(s.values)) for s in chart.plots[0].series] == [("東", [3, 5]), ("西", [2, 2.5])]
+    data = openpyxl.load_workbook(io.BytesIO(chart.part.chart_workbook.xlsx_part.blob)).active
+    assert list(data.values) == [(None, "東", "西"), ("1月", 3, 2), ("2月", 5, 2.5)]
+
+
 def verify():
+    verify_templates()
+    verify_layouts()
     letter = docx.Document("filled.docx")
     assert letter.paragraphs[0].text == letter.tables[0].cell(0, 0).text == "試料 A"
     assert letter.paragraphs[0].style.name == "Heading 1"

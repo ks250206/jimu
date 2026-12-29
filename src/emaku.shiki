@@ -1,6 +1,8 @@
 module emaku
 
 import ooxml as ox
+import masu
+import zu
 import std.xml
 import std.archive as zip
 
@@ -9,8 +11,14 @@ pub struct TextStyle {
   pub points: Int = 20, pub font: String = "Yu Gothic", pub color: String = "19465A",
   pub bold: Bool = false, pub italic: Bool = false, pub bullet: Bool = false, pub align: String = "l",
 }
-pub enum Shape { Styled(Rect, String, TextStyle), Drawing(Rect, String, String), Text(Rect, String), Picture(Rect, Array[Int]), Table(Rect, Array[Array[String]]) }
-pub struct Slide { pub shapes: Array[Shape] = [] }
+pub enum Shape { Styled(Rect, String, TextStyle), Drawing(Rect, String, String), Text(Rect, String), Picture(Rect, Array[Int]), Table(Rect, Array[Array[String]]), Plot(Rect, Chart) }
+// Each series is a name with one value per category. A scatter chart reads its
+// categories as numbers.
+pub struct Chart {
+  pub kind: zu.Kind = zu.Column, pub title: String = "", pub x_title: String = "", pub y_title: String = "",
+  pub categories: Array[String], pub series: Array[(String, Array[F64])],
+}
+pub struct Slide { pub shapes: Array[Shape] = [], pub title: String = "", pub notes: String = "" }
 pub struct Presentation { pub slides: Array[Slide] = [] }
 
 pub fn mm(x: Int, y: Int, w: Int, h: Int) -> Rect {
@@ -20,9 +28,14 @@ pub fn mm(x: Int, y: Int, w: Int, h: Int) -> Rect {
 pub fn presentation() -> Presentation { Presentation { .. } }
 pub fn slide() -> Slide { Slide { .. } }
 pub fn add_slide(p: Presentation, s: Slide) -> Presentation { Presentation { slides: p.slides.push(s) } }
-pub fn add_text(s: Slide, r: Rect, t: String) -> Slide { Slide { shapes: s.shapes.push(Text(r, t)) } }
-pub fn add_picture(s: Slide, r: Rect, png: Array[Int]) -> Slide { Slide { shapes: s.shapes.push(Picture(r, png)) } }
-pub fn add_table(s: Slide, r: Rect, rows: Array[Array[String]]) -> Slide { Slide { shapes: s.shapes.push(Table(r, rows)) } }
+pub fn add_text(s: Slide, r: Rect, t: String) -> Slide { Slide { shapes: s.shapes.push(Text(r, t)), ..s } }
+pub fn add_picture(s: Slide, r: Rect, png: Array[Int]) -> Slide { Slide { shapes: s.shapes.push(Picture(r, png)), ..s } }
+pub fn add_table(s: Slide, r: Rect, rows: Array[Array[String]]) -> Slide { Slide { shapes: s.shapes.push(Table(r, rows)), ..s } }
+
+pub fn add_chart(s: Slide, r: Rect, c: Chart) -> Slide { Slide { shapes: s.shapes.push(Plot(r, c)), ..s } }
+// The title appears in outlines and slide lists. It fills the top of the slide.
+pub fn with_title(s: Slide, title: String) -> Slide { Slide { title, ..s } }
+pub fn with_notes(s: Slide, notes: String) -> Slide { Slide { notes, ..s } }
 
 fn ns() -> String {
   " xmlns:p='http://schemas.openxmlformats.org/presentationml/2006/main' xmlns:r='" + ox.office() + "' xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'"
@@ -100,15 +113,91 @@ fn table(r: Rect, rows: Array[Array[String]], id: String) -> Result[String, Stri
   Ok(out + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
 }
 
-fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[Array[zip.Entry], String] {
+fn lines(s: String) -> String {
+  s.replace("\r\n", "\n").replace("\r", "\n").split("\n").iter().map(fn(line: String) {
+    "<a:p><a:r><a:rPr lang='ja-JP'/><a:t>" + xml.escape(line) + "</a:t></a:r></a:p>"
+  }).collect().join("")
+}
+
+fn placeholder(id: String, name: String, kind: String, properties: String, body: String) -> String {
+  "<p:sp><p:nvSpPr><p:cNvPr id='" + id + "' name='" + name + "'/><p:cNvSpPr><a:spLocks noGrp='1'" + (if body == "" { " noRot='1' noChangeAspect='1'" } else { "" }) + "/></p:cNvSpPr><p:nvPr><p:ph " + kind + "/></p:nvPr></p:nvSpPr><p:spPr>" + properties + "</p:spPr>" + body + "</p:sp>"
+}
+
+fn title_shape(id: String, text: String) -> String {
+  placeholder(id, "Title " + id, "type='title'", "", "<p:txBody><a:bodyPr/><a:lstStyle/>" + lines(text) + "</p:txBody>")
+}
+
+// Notes text is empty on the master and in the thumbnail placeholder.
+fn notes_shapes(text: String, sized: Bool) -> String {
+  let area = fn(r: Rect) -> String { if sized { transform(r, "a") + "<a:prstGeom prst='rect'><a:avLst/></a:prstGeom>" } else { "" } }
+  placeholder("2", "Slide Image", "type='sldImg'" + (if sized { " idx='2'" } else { "" }), area(Rect { x: 685800, y: 1143000, w: 5486400, h: 3086100 }), "") +
+    placeholder("3", "Notes", "type='body' idx='" + (if sized { "3" } else { "1" }) + "'", area(Rect { x: 685800, y: 4400550, w: 5486400, h: 3600450 }), "<p:txBody><a:bodyPr/><a:lstStyle/>" + lines(text) + "</p:txBody>")
+}
+
+fn mapping() -> String {
+  "<p:clrMap bg1='lt1' tx1='dk1' bg2='lt2' tx2='dk2' accent1='accent1' accent2='accent2' accent3='accent3' accent4='accent4' accent5='accent5' accent6='accent6' hlink='hlink' folHlink='folHlink'/>"
+}
+
+fn cache(tag: String, values: Array[String]) -> String {
+  let mut out = "<c:" + tag + ">" + (if tag == "numCache" { "<c:formatCode>General</c:formatCode>" } else { "" }) + "<c:ptCount val='" + values.len().to_string() + "'/>"
+  for i in 0..<values.len() { out += "<c:pt idx='" + i.to_string() + "'><c:v>" + xml.escape(values[i]) + "</c:v></c:pt>" }
+  out + "</c:" + tag + ">"
+}
+
+// The chart part and the workbook that PowerPoint opens to edit its data.
+fn chart_parts(c: Chart, at: String) -> Result[(String, Array[Int]), String] {
+  let n = c.categories.len()
+  if n == 0 {
+    return Err(at + ": chart without categories")
+  }
+  let scatter = c.kind == zu.Scatter
+  let mut keys: Array[masu.Value] = []
+  for s in c.categories {
+    keys = keys.push(if scatter { masu.Number(s.to_f64().ok_or(at + ": scatter categories must be numbers")?) } else { masu.Text(s) })
+  }
+  let mut rows: Array[Array[masu.Value]] = [[masu.Blank]]
+  for key in keys { rows = rows.push([key]) }
+  let range = fn(col: Int, first: Int, last: Int) -> Result[String, String] {
+    let name = masu.address(1, col)?
+    let letters = "$" + name.substring(0, name.len() - 1).unwrap() + "$"
+    Ok("Data!" + letters + first.to_string() + (if first == last { "" } else { ":" + letters + last.to_string() }))
+  }
+  let categories = if scatter { zu.reference("numRef", range(1, 2, n + 1)?, cache("numCache", keys.iter().map(masu.display).collect())) } else { zu.reference("strRef", range(1, 2, n + 1)?, cache("strCache", c.categories)) }
+  let mut series: Array[zu.Series] = []
+  for j in 0..<c.series.len() {
+    let (name, values) = c.series[j]
+    if values.len() != n {
+      return Err(at + ": series " + name + " does not match the categories")
+    }
+    rows[0] = rows[0].push(masu.Text(name))
+    for i in 0..<n {
+      if !values[i].is_finite() {
+        return Err(at + ": non-finite number")
+      }
+      rows[i + 1] = rows[i + 1].push(masu.Number(values[i]))
+    }
+    series = series.push(zu.Series {
+      name: zu.reference("strRef", range(j + 2, 1, 1)?, cache("strCache", [name])), categories, points: n,
+      values: zu.reference("numRef", range(j + 2, 2, n + 1)?, cache("numCache", values.iter().map(fn(x: F64) { x.to_string() }).collect())),
+    })
+  }
+  let body = zu.chart(c.kind, c.title, c.x_title, c.y_title, series, "<c:externalData r:id='rId1'><c:autoUpdate val='0'/></c:externalData>")?
+  Ok((body, ox.encode(masu.workbook("Data", rows)?)?))
+}
+
+struct SlideParts { entries: Array[zip.Entry], types: Array[(String, String)] }
+
+fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[SlideParts, String] {
   let mut out: Array[zip.Entry] = []
+  let mut types = [("ppt/slides/slide" + num + ".xml", "presentationml.slide")]
   let mut body = "<p:sld" + ns() + ">" + tree()
-  let mut links = ox.rel("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")
+  let mut links = ox.rel("rId1", "slideLayout", "../slideLayouts/slideLayout" + (if s.title == "" { "1" } else { "2" }) + ".xml")
+  if s.title != "" { body += title_shape((s.shapes.len() + 2).to_string(), s.title) }
   for i in 0..<s.shapes.len() {
     let id = (i + 2).to_string()
     let at = "slide" + num + " shape " + id
     let shape = s.shapes[i]
-    let rect = match shape { Styled(r, _, _) => r, Drawing(r, _, _) => r, Text(r, _) => r, Picture(r, _) => r, Table(r, _) => r }
+    let rect = match shape { Styled(r, _, _) => r, Drawing(r, _, _) => r, Text(r, _) => r, Picture(r, _) => r, Table(r, _) => r, Plot(r, _) => r }
     let line = match shape { Drawing(_, kind, _) => kind == "line", _ => false }
     if rect.x < 0 || rect.y < 0 || rect.w < 0 || rect.h < 0 || (rect.w == 0 && rect.h == 0) || (!line && (rect.w == 0 || rect.h == 0)) || rect.w > width || rect.h > height || rect.x > width - rect.w || rect.y > height - rect.h {
       return Err(at + ": invalid rectangle")
@@ -146,11 +235,27 @@ fn slide_parts(s: Slide, num: String, width: Int, height: Int) -> Result[Array[z
         body += "<p:pic><p:nvPicPr>" + prop + "<p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed='rId" + id + "'/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>" + geometry + "</p:spPr></p:pic>"
       },
       Table(r, rows) => { body += table(r, rows, id)? },
+      Plot(r, c) => {
+        let file = "chart" + num + "_" + id
+        let (chart, workbook) = chart_parts(c, at)?
+        out = out.push(ox.part("ppt/charts/" + file + ".xml", chart)?).push(zip.entry("ppt/embeddings/" + file + ".xlsx", workbook)?)
+        out = out.push(ox.rels("ppt/charts/_rels/" + file + ".xml.rels", ox.rel("rId1", "package", "../embeddings/" + file + ".xlsx"))?)
+        types = types.push(("ppt/charts/" + file + ".xml", "drawingml.chart"))
+        links += ox.rel("rId" + id, "chart", "../charts/" + file + ".xml")
+        body += "<p:graphicFrame><p:nvGraphicFramePr>" + prop + "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>" + transform(r, "p") + "<a:graphic><a:graphicData uri='http://schemas.openxmlformats.org/drawingml/2006/chart'><c:chart xmlns:c='http://schemas.openxmlformats.org/drawingml/2006/chart' r:id='rId" + id + "'/></a:graphicData></a:graphic></p:graphicFrame>"
+      },
     }
   }
   let file = "slide" + num + ".xml"
   out = out.push(ox.part("ppt/slides/" + file, body + end_tree() + "</p:sld>")?)
-  Ok(out.push(ox.rels("ppt/slides/_rels/" + file + ".rels", links)?))
+  if s.notes != "" {
+    let notes = "notesSlides/notesSlide" + num + ".xml"
+    links += ox.rel("rNotes", "notesSlide", "../" + notes)
+    out = out.push(ox.part("ppt/" + notes, "<p:notes" + ns() + ">" + tree() + notes_shapes(s.notes, false) + end_tree() + "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>")?)
+    out = out.push(ox.rels("ppt/notesSlides/_rels/notesSlide" + num + ".xml.rels", ox.rel("rId1", "notesMaster", "../notesMasters/notesMaster1.xml") + ox.rel("rId2", "slide", "../slides/" + file))?)
+    types = types.push(("ppt/" + notes, "presentationml.notesSlide"))
+  }
+  Ok(SlideParts { entries: out.push(ox.rels("ppt/slides/_rels/" + file + ".rels", links)?), types })
 }
 
 pub fn build(p: Presentation) -> Result[ox.Package, String] {
@@ -169,23 +274,39 @@ pub fn build_sized(p: Presentation, width: Int, height: Int) -> Result[ox.Packag
   let layout = "ppt/slideLayouts/slideLayout1.xml"
   let theme_path = "ppt/theme/theme1.xml"
   let empty = tree() + end_tree()
-  let mapping = "<p:clrMap bg1='lt1' tx1='dk1' bg2='lt2' tx2='dk2' accent1='accent1' accent2='accent2' accent3='accent3' accent4='accent4' accent5='accent5' accent6='accent6' hlink='hlink' folHlink='folHlink'/>"
+  let titled = "ppt/slideLayouts/slideLayout2.xml"
+  let title_area = transform(Rect { x: width / 20, y: height / 20, w: width * 9 / 10, h: height * 13 / 100 }, "a") + "<a:prstGeom prst='rect'><a:avLst/></a:prstGeom>"
+  let master_title = placeholder("2", "Title", "type='title'", title_area, "<p:txBody><a:bodyPr anchor='ctr'><a:normAutofit/></a:bodyPr><a:lstStyle/>" + lines("Title") + "</p:txBody>")
+  let text_styles = "<p:txStyles><p:titleStyle><a:lvl1pPr algn='l'><a:defRPr sz='3200' b='1'><a:solidFill><a:schemeClr val='tx2'/></a:solidFill><a:latin typeface='+mj-lt'/><a:ea typeface='+mj-ea'/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle/><p:otherStyle/></p:txStyles>"
   let mut entries = [
     ox.part(theme_path, theme())?,
-    ox.part(master, "<p:sldMaster" + ns() + ">" + empty + mapping + "<p:sldLayoutIdLst><p:sldLayoutId id='2147483649' r:id='rId1'/></p:sldLayoutIdLst></p:sldMaster>")?,
-    ox.rels("ppt/slideMasters/_rels/slideMaster1.xml.rels", ox.rel("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml") + ox.rel("rId2", "theme", "../theme/theme1.xml"))?,
-    ox.part(layout, "<p:sldLayout" + ns() + " type='blank' preserve='1'>" + empty + "</p:sldLayout>")?,
+    ox.part(master, "<p:sldMaster" + ns() + ">" + tree() + master_title + end_tree() + mapping() + "<p:sldLayoutIdLst><p:sldLayoutId id='2147483649' r:id='rId1'/><p:sldLayoutId id='2147483650' r:id='rId3'/></p:sldLayoutIdLst>" + text_styles + "</p:sldMaster>")?,
+    ox.rels("ppt/slideMasters/_rels/slideMaster1.xml.rels", ox.rel("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml") + ox.rel("rId2", "theme", "../theme/theme1.xml") + ox.rel("rId3", "slideLayout", "../slideLayouts/slideLayout2.xml"))?,
+    ox.part(layout, "<p:sldLayout" + ns() + " type='blank' preserve='1'>" + empty.replace("<p:cSld>", "<p:cSld name='Blank'>") + "</p:sldLayout>")?,
     ox.rels("ppt/slideLayouts/_rels/slideLayout1.xml.rels", ox.rel("rId1", "slideMaster", "../slideMasters/slideMaster1.xml"))?,
+    ox.part(titled, "<p:sldLayout" + ns() + " type='titleOnly' preserve='1'>" + tree().replace("<p:cSld>", "<p:cSld name='Title Only'>") + title_shape("2", "Title") + end_tree() + "</p:sldLayout>")?,
+    ox.rels("ppt/slideLayouts/_rels/slideLayout2.xml.rels", ox.rel("rId1", "slideMaster", "../slideMasters/slideMaster1.xml"))?,
   ]
-  let mut types = [(main, "presentationml.presentation.main"), (master, "presentationml.slideMaster"), (layout, "presentationml.slideLayout"), (theme_path, "theme")]
+  let mut types = [(main, "presentationml.presentation.main"), (master, "presentationml.slideMaster"), (layout, "presentationml.slideLayout"), (titled, "presentationml.slideLayout"), (theme_path, "theme")]
   let mut links = ox.rel("rId1", "slideMaster", "slideMasters/slideMaster1.xml")
-  let mut body = "<p:presentation" + ns() + "><p:sldMasterIdLst><p:sldMasterId id='2147483648' r:id='rId1'/></p:sldMasterIdLst><p:sldIdLst>"
+  let mut body = "<p:presentation" + ns() + "><p:sldMasterIdLst><p:sldMasterId id='2147483648' r:id='rId1'/></p:sldMasterIdLst>"
+  if p.slides.iter().any(fn(s: Slide) { s.notes != "" }) {
+    let notes = "ppt/notesMasters/notesMaster1.xml"
+    entries = entries.push(ox.part("ppt/theme/theme2.xml", theme())?)
+    entries = entries.push(ox.part(notes, "<p:notesMaster" + ns() + ">" + tree() + notes_shapes("Notes", true) + end_tree() + mapping() + "</p:notesMaster>")?)
+    entries = entries.push(ox.rels("ppt/notesMasters/_rels/notesMaster1.xml.rels", ox.rel("rId1", "theme", "../theme/theme2.xml"))?)
+    types = types.push((notes, "presentationml.notesMaster")).push(("ppt/theme/theme2.xml", "theme"))
+    links += ox.rel("rNotes", "notesMaster", "notesMasters/notesMaster1.xml")
+    body += "<p:notesMasterIdLst><p:notesMasterId r:id='rNotes'/></p:notesMasterIdLst>"
+  }
+  body += "<p:sldIdLst>"
   for i in 0..<p.slides.len() {
     let num = (i + 1).to_string()
     let file = "slides/slide" + num + ".xml"
     let rid = "rId" + (i + 2).to_string()
-    for e in slide_parts(p.slides[i], num, width, height)? { entries = entries.push(e) }
-    types = types.push(("ppt/" + file, "presentationml.slide"))
+    let made = slide_parts(p.slides[i], num, width, height)?
+    entries = entries.concat(made.entries)
+    types = types.concat(made.types)
     links += ox.rel(rid, "slide", file)
     body += "<p:sldId id='" + (256 + i).to_string() + "' r:id='" + rid + "'/>"
   }
@@ -195,11 +316,11 @@ pub fn build_sized(p: Presentation, width: Int, height: Int) -> Result[ox.Packag
 }
 
 pub fn add_styled(s: Slide, r: Rect, body: String, style: TextStyle) -> Slide {
-  Slide { shapes: s.shapes.push(Styled(r, body, style)) }
+  Slide { shapes: s.shapes.push(Styled(r, body, style)), ..s }
 }
 
 pub fn add_shape(s: Slide, r: Rect, kind: String, color: String) -> Slide {
-  Slide { shapes: s.shapes.push(Drawing(r, kind, color)) }
+  Slide { shapes: s.shapes.push(Drawing(r, kind, color)), ..s }
 }
 
 pub fn arrange(p: Presentation, order: Array[Int]) -> Result[Presentation, String] {
@@ -237,4 +358,116 @@ pub fn slide_text(p: ox.Package) -> Result[Array[Array[String]], String] {
     out = out.push(paragraphs(ox.element(p, path)?))
   }
   Ok(out)
+}
+
+// Speaker notes in display order, with an empty string for a slide without.
+pub fn slide_notes(p: ox.Package) -> Result[Array[String], String] {
+  let ids = ox.element(p, p.main)?.first_child("p:sldIdLst").ok_or("not a presentation")?
+  let mut out: Array[String] = []
+  for e in ids.children_named("p:sldId") {
+    let path = ox.target(p, p.main, e.attr("r:id").ok_or("missing slide id")?, "slide")?
+    let mut text = ""
+    for link in p.links {
+      if link.source == path && link.kind == "notesSlide" { text = body_text(ox.element(p, link.target)?) }
+    }
+    out = out.push(text)
+  }
+  Ok(out)
+}
+
+fn find(el: xml.Element, name: String) -> Option[xml.Element] {
+  if el.name == name {
+    return Some(el)
+  }
+  for child in ox.elements(el) { if let Some(found) = find(child, name) {
+    return Some(found)
+  }
+  }
+  None
+}
+
+fn body_text(root: xml.Element) -> String {
+  if root.name == "p:sp" {
+    let kind = match find(root, "p:ph") { Some(ph) => ph.attr("type").unwrap_or(""), None => "" }
+    if kind != "body" {
+      return ""
+    }
+    let mut out: Array[String] = []
+    if let Some(body) = root.first_child("p:txBody") {
+      for para in body.children_named("a:p") { out = out.push(paragraphs(para).join("")) }
+    }
+    return out.join("\n")
+  }
+  ox.elements(root).iter().map(body_text).filter(fn(s: String) { s != "" }).collect().join("\n")
+}
+
+// Replace a slide by one filled copy per record, in place. The index is zero
+// based in display order. Pictures are shared between the copies.
+pub fn repeat_slide(p: ox.Package, index: Int, records: Array[Array[(String, String)]]) -> Result[ox.Package, String] {
+  if records.is_empty() {
+    return Err("no records for the slide")
+  }
+  let root = ox.element(p, p.main)?
+  let list = root.first_child("p:sldIdLst").ok_or("not a presentation")?
+  let entry = list.children_named("p:sldId").get(index).ok_or("invalid slide index")?
+  let path = ox.target(p, p.main, entry.attr("r:id").ok_or("missing slide id")?, "slide")?
+  let mut notes = ""
+  for link in p.links {
+    if link.source != path { continue }
+    match link.kind {
+      "notesSlide" => { notes = link.target },
+      "slideLayout" | "image" | "slide" => (),
+      _ => return Err("cannot repeat a slide with " + link.kind),
+    }
+  }
+  let count = records.len() - 1
+  let slides = ox.fresh_paths(p, "ppt/slides/slide", ".xml", count)
+  let pages = ox.fresh_paths(p, "ppt/notesSlides/notesSlide", ".xml", count)
+  let slide = ox.element(p, path)?
+  let mut out = ox.with_xml(p, path, ox.fill(slide, records[0])?)?
+  if notes != "" { out = ox.with_xml(out, notes, ox.fill(ox.element(p, notes)?, records[0])?)? }
+  let mut highest = 255
+  for e in list.children_named("p:sldId") {
+    let id = e.attr("id").unwrap_or("").to_int().ok_or("invalid slide id")?
+    if id > highest { highest = id }
+  }
+  // Rewrite the targets of one kind, keeping external links.
+  let relations = fn(source: String, kind: String, target: String, copy: String) -> Result[zip.Entry, String] {
+    let el = ox.transform(ox.element(p, ox.rels_path(source))?, fn(r: xml.Element) -> Result[Option[xml.Element], String] {
+      Ok(Some(if r.attr("Type").unwrap_or("").ends_with("/" + kind) { ox.with_attr(r, "Target", "/" + target) } else { r }))
+    })?.unwrap()
+    ox.part(ox.rels_path(copy), el.to_string())
+  }
+  let mut parts: Array[(zip.Entry, String)] = []
+  let mut links: Array[ox.Link] = []
+  let mut ids: Array[(String, String)] = []
+  let base = ox.fresh_id(p, p.main)?
+  for k in 0..<count {
+    parts = parts.push((ox.part(slides[k], ox.fill(slide, records[k + 1])?.to_string())?, ox.mime("presentationml.slide")))
+    parts = parts.push((relations(path, "notesSlide", pages[k], slides[k])?, ""))
+    if notes != "" {
+      parts = parts.push((ox.part(pages[k], ox.fill(ox.element(p, notes)?, records[k + 1])?.to_string())?, ox.mime("presentationml.notesSlide")))
+      parts = parts.push((relations(notes, "slide", slides[k], pages[k])?, ""))
+    }
+    let rid = if k == 0 { base } else { base + "_" + k.to_string() }
+    links = links.push(ox.Link { source: p.main, id: rid, kind: "slide", target: "/" + slides[k] })
+    ids = ids.push(((highest + k + 1).to_string(), rid))
+  }
+  // Sections keep their own list of slide ids.
+  let updated = ox.transform(root, fn(el: xml.Element) -> Result[Option[xml.Element], String] {
+    let name = if el.name == "p:sldIdLst" { "p:sldId" } else if el.name == "p14:sldIdLst" { "p14:sldId" } else { "" }
+    if name == "" {
+      return Ok(Some(el))
+    }
+    let mut children: Array[xml.Node] = []
+    for e in ox.elements(el) {
+      children = children.push(xml.El(e))
+      if e.name != name || e.attr("id") != entry.attr("id") { continue }
+      for (id, rid) in ids {
+        children = children.push(xml.El(xml.Element { name, attrs: if name == "p:sldId" { [("id", id), ("r:id", rid)] } else { [("id", id)] }, children: [] }))
+      }
+    }
+    Ok(Some(ox.with_children(el, children)))
+  })?.unwrap()
+  ox.extend(ox.with_xml(out, p.main, updated)?, parts, links)
 }

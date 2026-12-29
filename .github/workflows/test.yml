@@ -87,7 +87,7 @@ jobs:
             "https://github.com/ks250206/shiki-lang/releases/download/v0.14.0/$name.zip"
           python -c 'import hashlib, sys; sys.exit(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2])' \
             "$name.zip" "${{ matrix.sha256 }}"
-          unzip -q "$name.zip" -d shiki
+          if command -v unzip; then unzip -q "$name.zip" -d shiki; else python -m zipfile -e "$name.zip" shiki; fi
           "shiki/$name/shiki" --version --verbose | grep 'stage2-embedded: true'
           echo "$RUNNER_TEMP/shiki/$name" >> "$GITHUB_PATH"
       - name: Exercise the portable library

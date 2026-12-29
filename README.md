@@ -84,3 +84,20 @@ let result = ox.render(source, [("name", "試料 A"), ("value", "2.5 V")])?
 - emaku.build_sized はスライドの幅と高さを EMU で受け取ります。add_styled は書体・色・サイズ・箇条書きなど、add_shape は矩形・楕円・矢印・線などを指定できます。画像は PNG と JPEG を受け取ります。arrange は作成中の資料に対し0始まりのスライド番号の配列で複製、並べ替え、削除を行います。slide_text は既存資料から表示順にテキストを抽出します。
 - shorui.append_block で BreakPage、Items、Hyperlink、Picture を追加します。画像サイズは EMU、build_page の用紙と余白は twip（1/20ポイント）です。ヘッダー、フッター、ページ番号を指定できます。paragraphs は本文直下の段落テキストを取得します。
 - [実行例](examples/report/src/main.shiki) と [相互運用テスト](examples/report/interop.py) に3形式の設定と検証手順があります。
+
+## 型付きの Excel テーブル
+
+`masu.read_records(package, "Sheet", "A1", "D10")` は先頭行の見出しをキーにして各行を読みます。空の見出しや重複はエラーです。`Records.columns` で列の順序を選び、`write_records` で新しいブックに書けます。[型付きテーブルの例](tests/records.shiki)
+
+- Scalar は通常のセル値、DateTime は ISO 日付と1日に対する時刻の割合、ClockValue は時刻の数値、Percent は元の比率です。25% は 0.25 です。
+- 組み込みの一般的な日付・時刻・割合と単純なカスタム表示形式を判定します。複雑なロケール指定や引用符付きの表示形式では元の数値を保持します。1900年と1904年の基準日に対応し、実在しない1900年2月29日はエラーになります。数式セルはキャッシュの値を使います。
+
+## 既存ファイルの編集
+
+[編集操作と制約](EDITOR.md) に、行の繰り返し、グラフ、ピボット、スライド複製、画像、Word のコメントなどをまとめました。追加の Python 依存はこのファイル編集機能だけで使います。通常の Shiki API は従来どおり単独で利用できます。
+
+## API と互換性
+
+[公開 API 一覧](API.md) と [変更履歴](CHANGELOG.md) を参照してください。既存の Result 戻り値を保ち、必要な箇所で `context("load", result)` を使うと、ライブラリ名、操作名、元のエラーを持つ Failure に変換できます。
+
+`shiki test` でテストを実行します。`python tools/quality.py` は API 一覧と実装の一致を検査し、[性能測定用の例](examples/performance/src/main.shiki) を Interpreter で測定します。中央値が設定した上限を超えると失敗します。実行環境の差を考慮した粗い検査です。公開 API の変更時は互換性と移行方法を確認して変更履歴に記載し、`python tools/quality.py --update` で一覧を更新します。将来廃止する API は削除前に代替手段を案内します。

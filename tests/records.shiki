@@ -1,0 +1,12 @@
+import jimu.masu as x
+
+@test fn roundtrip() {
+  let empty: Map[String, x.Typed] = Map.new()
+  let row = empty.insert("day", x.DateTime("2024-02-29", 0.5)).insert("rate", x.Percent(0.25)).insert("at", x.ClockValue(0.5)).insert("flag", x.Scalar(x.Boolean(true)))
+  let book = x.write_records("test", x.Records { columns: ["flag", "day", "at", "rate"], rows: [row] }).unwrap()
+  let result = x.read_records(book, "test", "A1", "D2").unwrap()
+  assert result.rows[0].get("day") == Some(x.DateTime("2024-02-29", 0.5))
+  assert result.rows[0].get("rate") == Some(x.Percent(0.25))
+  assert result.rows[0].get("at") == Some(x.ClockValue(0.5))
+  assert x.write_records("test", x.Records { columns: ["a", "a"], rows: [] }).is_err()
+}

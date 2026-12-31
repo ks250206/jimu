@@ -1,0 +1,76 @@
+---
+title: Jimu 公式ガイド
+description: XLSX の読み取りとセル更新・PPTX のスライド作成・DOCX の報告書生成を行う Shiki ライブラリ Jimu（事務）の公式ガイド。
+template: splash
+hero:
+  title: 'Jimu <span>事務</span>'
+  tagline: 一つの集計結果から、Excel（XLSX）・PowerPoint（PPTX）・Word（DOCX）の編集可能な Office 文書を読み書き・生成する Shiki ライブラリです。標準 OOXML の部品管理を共通化し、各形式を独立して利用できます。
+  image:
+    html: '<img src="./hero.svg" alt="Jimu の Office 文書処理構成図" />'
+  actions:
+    - text: はじめる
+      link: ./guide/start/
+      icon: right-arrow
+    - text: API リファレンス
+      link: ./reference/api/
+      variant: secondary
+---
+
+## 一つの集計表から 3 形式の文書を作る
+
+`jimu.masu`（枡）で集計表を読み取り、`jimu.shorui`（書類）の報告書や `jimu.emaku`（絵幕）の発表資料へそのまま配置できます。生成した表やグラフは Office ソフト側で編集可能な状態を保ちます。
+
+```shiki
+import jimu.masu as x
+import jimu.emaku as p
+import jimu.shorui as w
+import jimu.ooxml as ox
+
+fn report() -> Result[ox.Package, String] {
+  let book = x.workbook("集計", [
+    [x.Text("試料"), x.Text("平均値")],
+    [x.Text("A"), x.Number(2.5)],
+  ])?
+  let rows = x.table(x.sheet(book, "集計")?, "A1", "B2")?
+  let doc = w.append_heading(w.document(), "測定結果", 1)
+  w.build(w.append_table(doc, rows))
+}
+```
+
+既存テンプレートの `{{name}}` 差し込み（`ooxml.render`）や、行・段落・スライドの繰り返し展開、数式参照の自動追従、大容量シートの行単位ストリーム入出力にも対応しています。
+
+## 目的から探す
+
+<div class="topics">
+  <a href="./guide/start/">
+    <strong>導入と基本構成</strong>
+    <small>shiki.toml への追加、モジュール構成、ooxml による開閉・テンプレート差し込み、エラー文脈の付与</small>
+  </a>
+  <a href="./guide/xlsx/">
+    <strong>Excel（masu・formula）</strong>
+    <small>範囲読取・セル更新・書式・入力規則・グラフ・型付きテーブル・行繰り返しと数式追従・大容量ストリーム</small>
+  </a>
+  <a href="./guide/pptx/">
+    <strong>PowerPoint（emaku・zu）</strong>
+    <small>スライド生成・文字書式・図形・画像・表・タイトル枠・発表者ノート・編集可能なグラフ・スライド複製</small>
+  </a>
+  <a href="./guide/docx/">
+    <strong>Word（shorui）</strong>
+    <small>見出し・段落書式・表レイアウトとセル結合・画像・リスト・ページ設定・行と段落の繰り返し展開</small>
+  </a>
+  <a href="./guide/editor/">
+    <strong>既存ファイルの高度な編集（editor）</strong>
+    <small>Python アダプター tools/office.py によるピボット・アニメーション・目次・コメント・変更履歴と制約事項</small>
+  </a>
+  <a href="./reference/api/">
+    <strong>公開 API リファレンス</strong>
+    <small>jimu.lib・ooxml・masu・emaku・shorui・zu・editor の全公開型・関数シグネチャ一覧</small>
+  </a>
+</div>
+
+## 関連するガイド
+
+- [Shiki のガイド](https://ks250206.github.io/shiki-lang/)：Shiki 言語の文法、型、標準ライブラリ（`std.archive`・`std.xml`・`std.io` など）
+- [Jiku](https://ks250206.github.io/jiku/)：軸名と座標を使って多次元配列を整列・集計するライブラリ
+- [Zairyo](https://ks250206.github.io/zairyo/)：実験データの解析や材料構造・物性計算を行うライブラリ
+- [Shiki Ext](https://ks250206.github.io/shiki-ext/)：論文向け作図・最適化・実験自動化をまとめた拡張ライブラリ群

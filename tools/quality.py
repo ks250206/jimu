@@ -10,7 +10,7 @@ package = next(line.split('"')[1] for line in (root / "shiki.toml").read_text().
 doc = json.loads(subprocess.check_output(["shiki", "doc", "--format", "json"], cwd=root))
 sections = {}
 for item in doc["types"] + doc["functions"]:
-    module, _, name = item["name"].rpartition(".")
+    module, _, name = item.get("qualifiedName", item["name"]).rpartition(".")
     group = package + "." + module if module else package
     sections.setdefault(group, []).append(" ".join(item["signature"].split()))
 lines = ["# 公開 API", "", "`python tools/quality.py --update` で生成します。変更時は差分と互換性を確認してください。"]

@@ -3,7 +3,7 @@ title: 導入と基本構成
 description: Jimu（事務）のインストール、shiki.toml の依存設定、モジュール構成、ooxml によるファイル入出力とテンプレート差し込みの基本を解説します。
 ---
 
-Jimu（事務）は、Shiki Edition 2026 で Excel（XLSX）・PowerPoint（PPTX）・Word（DOCX）を読み書きするための Office 文書ライブラリです。Shiki 0.14.0（Linux Interpreter / Native）で動作を確認しています。
+Jimu（事務）は、Shiki Edition 2026 で Excel（XLSX）・PowerPoint（PPTX）・Word（DOCX）を読み書きするための Office 文書ライブラリです。Shiki 0.15.2（Linux Interpreter / Native）で動作を確認しています。
 
 ## プロジェクトへの追加
 
